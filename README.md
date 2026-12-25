@@ -11,27 +11,29 @@ This is a fork of [0xERR0R/blocky](https://github.com/0xERR0R/blocky) that adds 
 
 ## Quick Start on Linux
 
-### 1. Build from source
+### 1. Download the binary
 
 ```bash
-# Install Go (if not present)
-# Ubuntu/Debian: sudo apt install golang-go
+curl -fLO https://github.com/dmitryporotnikov/blocky-with-api/releases/latest/download/blocky-linux-amd64
+curl -fLO https://github.com/dmitryporotnikov/blocky-with-api/releases/latest/download/checksums.txt
+sha256sum --check --ignore-missing checksums.txt
+sudo install -m 755 blocky-linux-amd64 /usr/local/bin/blocky
+```
 
-# Optional: install net-tools for checking ports
-sudo apt install net-tools
+Each release also includes `blocky-linux-arm64`, `blocky-linux-armv7`, `blocky-windows-amd64.exe`, and `blocky-darwin-arm64`. Every push to `main` publishes a new release tagged `vYYYY.MM.DD-<run number>`.
+
+#### Building from source (alternative)
+
+```bash
+# Install the Go version listed in go.mod (distribution packages are often too old)
 
 # Clone this repository
 git clone https://github.com/dmitryporotnikov/blocky-with-api.git
 cd blocky-with-api
 
-# Build
+# Build and install
 go build -o blocky
-
-# Make executable
-chmod +x blocky
-
-# Move to your PATH (optional)
-sudo mv blocky /usr/local/bin/
+sudo install -m 755 blocky /usr/local/bin/blocky
 ```
 
 ### 2. Create a configuration File
@@ -106,6 +108,7 @@ sudo mkdir -p /var/lib/blocky
 
 sudo chown -R blocky:blocky /var/lib/blocky
 sudo chown blocky:blocky /etc/blocky/config.yml
+sudo chown blocky:blocky /etc/blocky/records.yaml
 
 ```
 
