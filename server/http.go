@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"net"
 	"net/http"
@@ -10,7 +11,7 @@ import (
 
 	"github.com/0xERR0R/blocky/config"
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/cors"
+	"github.com/rs/cors"
 )
 
 type httpServer struct {
@@ -79,7 +80,7 @@ func secureHeadersMiddleware(next http.Handler) http.Handler {
 			w.Header().Set("Strict-Transport-Security", "max-age=63072000")
 			w.Header().Set("X-Frame-Options", "DENY")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("x-xss-protection", "1; mode=block")
+			w.Header().Set("X-XSS-Protection", "1; mode=block")
 		}
 
 		next.ServeHTTP(w, r)
@@ -91,38 +92,57 @@ func newCORSMiddleware() httpMiddleware {
 
 	options := cors.Options{
 		AllowCredentials: true,
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "X-API-Key"},
-		AllowedMethods:   []string{"GET", "POST"},
-		AllowedOrigins:   []string{"*"},
-		ExposedHeaders:   []string{"Link"},
-		MaxAge:           int(corsMaxAge.Seconds()),
+		// Allow all request headers: web UIs send tool-specific headers
+		// (e.g. Grafana action buttons always add 'X-Grafana-Action') and a
+		// disallowed header makes the preflight fail. The API attaches no
+		// security semantics to request headers, and rs/cors answers a
+		// wildcard by echoing the requested headers, which is spec-compliant
+		// also for 'Authorization'.
+		AllowedHeaders: []string{"*"},
+		AllowedMethods: []string{"GET", "POST"},
+		AllowedOrigins: []string{"*"},
+		// Allow Chromium's Private Network Access preflights, sent when a
+		// public site addresses a private IP (e.g. a hosted Grafana
+		// dashboard calling the blocky API on a LAN)
+		AllowPrivateNetwork: true,
+		ExposedHeaders:      []string{"Link"},
+		MaxAge:              int(corsMaxAge.Seconds()),
 	}
 
 	return cors.New(options).Handler
 }
 
-// APIKeyAuthMiddleware returns a middleware that authenticates requests using API key
+const (
+	apiKeyHeader  = "X-API-Key"
+	apiPathPrefix = "/api"
+	bearerPrefix  = "Bearer "
+	unauthorized  = "Unauthorized"
+)
+
+// APIKeyAuthMiddleware authenticates every /api request with the configured key. The key
+// is accepted in the X-API-Key header or as an Authorization bearer token. Requests to
+// other paths (metrics, DoH, docs, ...) are not affected.
 func APIKeyAuthMiddleware(apiKey string) httpMiddleware {
+	expected := []byte(apiKey)
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Skip auth for non-API paths (metrics, DoH, docs, etc.)
-			if !strings.HasPrefix(r.URL.Path, "/api") {
+			if !strings.HasPrefix(r.URL.Path, apiPathPrefix) {
 				next.ServeHTTP(w, r)
+
 				return
 			}
 
-			// Check for API key in X-API-Key header or Authorization header
-			key := r.Header.Get("X-API-Key")
+			key := r.Header.Get(apiKeyHeader)
 			if key == "" {
-				// Also check Authorization header with Bearer scheme
-				auth := r.Header.Get("Authorization")
-				if strings.HasPrefix(auth, "Bearer ") {
-					key = strings.TrimPrefix(auth, "Bearer ")
+				if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, bearerPrefix) {
+					key = strings.TrimPrefix(auth, bearerPrefix)
 				}
 			}
 
-			if key != apiKey {
-				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			if subtle.ConstantTimeCompare([]byte(key), expected) != 1 {
+				http.Error(w, unauthorized, http.StatusUnauthorized)
+
 				return
 			}
 

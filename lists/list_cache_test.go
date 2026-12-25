@@ -8,8 +8,13 @@ import (
 	"io"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"testing"
+	"testing/iotest"
+	"testing/synctest"
 
+	"github.com/0xERR0R/blocky/cache/stringcache"
 	"github.com/0xERR0R/blocky/config"
 	. "github.com/0xERR0R/blocky/evt"
 	"github.com/0xERR0R/blocky/lists/parsers"
@@ -22,6 +27,72 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+func TestCancelBlockedListProducer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		hosts := make(chan string)
+		done := make(chan error, 1)
+		source := &textOpener{source: config.TextBytesSource("blocked.example")}
+		go func() { done <- (&ListCache{}).parseFile(ctx, source, hosts) }()
+
+		synctest.Wait() // The producer has a host to send, but no consumer started.
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected cancellation, got %v", err)
+			}
+		default:
+			<-hosts // Release the stranded producer before failing the test.
+			t.Fatal("producer still needs a consumer after cancellation")
+		}
+	})
+}
+
+type panicFirstGroupCache struct {
+	stringcache.GroupedStringCache
+
+	failedGroup string
+}
+
+func (c *panicFirstGroupCache) Refresh(group string) stringcache.GroupFactory {
+	if c.failedGroup == "" {
+		c.failedGroup = group
+		panic("group panic")
+	}
+
+	return c.GroupedStringCache.Refresh(group)
+}
+
+func TestGroupPanicIsolation(t *testing.T) {
+	for _, operation := range []string{"refresh", "seed"} {
+		t.Run(operation, func(t *testing.T) {
+			cache := &panicFirstGroupCache{GroupedStringCache: stringcache.NewInMemoryGroupedStringCache()}
+			b := &ListCache{groupedCache: cache, refreshSem: make(chan struct{}, 1), groupSources: map[string][]config.BytesSource{
+				"a": {config.TextBytesSource("a.example")}, "b": {config.TextBytesSource("b.example")},
+			}}
+			b.cfg.Downloads.CachePath = t.TempDir()
+			defer func() {
+				if p := recover(); p != "group panic" {
+					t.Fatalf("unexpected panic: %v", p)
+				}
+				for group := range b.groupSources {
+					if group != cache.failedGroup && cache.ElementCount(group) != 1 {
+						t.Errorf("healthy group %s not published", group)
+					}
+				}
+			}()
+			if operation == "seed" {
+				b.seedFromDisk(t.Context())
+			} else {
+				_ = b.Refresh(t.Context())
+			}
+		})
+	}
+}
 
 var _ = Describe("ListCache", func() {
 	var (
@@ -87,6 +158,16 @@ var _ = Describe("ListCache", func() {
 	})
 
 	Describe("List cache and matching", func() {
+		When("No lists are configured", func() {
+			BeforeEach(func() {
+				lists = map[string][]config.BytesSource{}
+			})
+
+			It("should not match anything", func() {
+				Expect(sut.Match("google.com", []string{"gr1"})).Should(BeEmpty())
+			})
+		})
+
 		When("List is empty", func() {
 			BeforeEach(func() {
 				lists = map[string][]config.BytesSource{
@@ -123,13 +204,65 @@ var _ = Describe("ListCache", func() {
 
 			It("should delete existing elements from group cache", func(ctx context.Context) {
 				group := sut.Match("blocked1.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 
 				err := sut.refresh(ctx)
 				Expect(err).Should(Succeed())
 
 				group = sut.Match("blocked1.com", []string{"gr1"})
 				Expect(group).Should(BeEmpty())
+			})
+		})
+		When("a source body is interrupted during refresh", func() {
+			BeforeEach(func() {
+				mockDownloader = NewMockFileDownloader(GinkgoT())
+				mockDownloader.On("DownloadFile", mock.Anything, mock.Anything).
+					Return(io.NopCloser(strings.NewReader("old-head.example\nold-tail.example\n")), nil).Once()
+				lists = map[string][]config.BytesSource{
+					"ads": {
+						{Type: config.BytesSourceTypeFile, From: filepath.Join(GinkgoT().TempDir(), "missing")},
+						mockListSource(), config.TextBytesSource("healthy.example"),
+					},
+				}
+			})
+
+			It("keeps the active group and accepts a later complete smaller list", func() {
+				groups := []string{"ads"}
+				Expect(sut.Match("old-tail.example", groups)).To(HaveKey("ads"))
+				body := io.MultiReader(strings.NewReader("new-prefix.example\n"), iotest.ErrReader(io.ErrUnexpectedEOF))
+				mockDownloader.On("DownloadFile", mock.Anything, mock.Anything).Return(io.NopCloser(body), nil).Once()
+
+				refreshErr := sut.Refresh(ctx)
+				Expect(sut.Match("old-tail.example", groups)).To(HaveKey("ads"))
+				Expect(sut.Match("new-prefix.example", groups)).To(BeEmpty())
+				Expect(errors.Is(refreshErr, io.ErrUnexpectedEOF)).To(BeTrue())
+
+				mockDownloader.On("DownloadFile", mock.Anything, mock.Anything).
+					Return(io.NopCloser(strings.NewReader("replacement.example\n")), nil).Once()
+				Expect(sut.Refresh(ctx)).To(Succeed())
+				Expect(sut.Match("old-tail.example", groups)).To(BeEmpty())
+				Expect(sut.Match("replacement.example", groups)).To(HaveKey("ads"))
+			})
+
+			It("keeps the active group when the refresh context is canceled mid-read", func() {
+				refreshCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				r, w := io.Pipe()
+				mockDownloader.On("DownloadFile", mock.Anything, mock.Anything).Return(r, nil).Once()
+				go func() {
+					_, _ = io.WriteString(w, "new-prefix.example\n")
+					cancel()
+					_ = w.Close()
+				}()
+				err := sut.Refresh(refreshCtx)
+				Expect(sut.Match("old-tail.example", []string{"ads"})).To(HaveKey("ads"))
+				Expect(sut.Match("new-prefix.example", []string{"ads"})).To(BeEmpty())
+				Expect(errors.Is(err, context.Canceled)).To(BeTrue())
+
+				mockDownloader.On("DownloadFile", mock.Anything, mock.Anything).
+					Return(io.NopCloser(strings.NewReader("replacement.example\n")), nil).Once()
+				Expect(sut.Refresh(ctx)).To(Succeed())
+				Expect(sut.Match("replacement.example", []string{"ads"})).To(HaveKey("ads"))
 			})
 		})
 		When("List has invalid lines", func() {
@@ -147,10 +280,10 @@ var _ = Describe("ListCache", func() {
 
 			It("should still other domains", func() {
 				group := sut.Match("inlinedomain1.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 
 				group = sut.Match("inlinedomain2.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 			})
 		})
 		When("a temporary/transient err occurs on download", func() {
@@ -176,7 +309,7 @@ var _ = Describe("ListCache", func() {
 				By("Lists loaded without timeout", func() {
 					Eventually(func(g Gomega) {
 						group := sut.Match("blocked1.com", []string{"gr1"})
-						g.Expect(group).Should(ContainElement("gr1"))
+						g.Expect(group).Should(HaveKey("gr1"))
 					}, "1s").Should(Succeed())
 				})
 
@@ -184,14 +317,14 @@ var _ = Describe("ListCache", func() {
 
 				By("List couldn't be loaded due to timeout", func() {
 					group := sut.Match("blocked1.com", []string{"gr1"})
-					Expect(group).Should(ContainElement("gr1"))
+					Expect(group).Should(HaveKey("gr1"))
 				})
 
 				_ = sut.Refresh(ctx)
 
 				By("List couldn't be loaded due to timeout", func() {
 					group := sut.Match("blocked1.com", []string{"gr1"})
-					Expect(group).Should(ContainElement("gr1"))
+					Expect(group).Should(HaveKey("gr1"))
 				})
 			})
 		})
@@ -214,14 +347,14 @@ var _ = Describe("ListCache", func() {
 			It("should keep existing elements from group cache", func(ctx context.Context) {
 				By("Lists loaded without err", func() {
 					group := sut.Match("blocked1.com", []string{"gr1"})
-					Expect(group).Should(ContainElement("gr1"))
+					Expect(group).Should(HaveKey("gr1"))
 				})
 
 				Expect(sut.refresh(ctx)).Should(HaveOccurred())
 
 				By("Lists from first load is kept", func() {
 					group := sut.Match("blocked1.com", []string{"gr1"})
-					Expect(group).Should(ContainElement("gr1"))
+					Expect(group).Should(HaveKey("gr1"))
 				})
 			})
 		})
@@ -235,13 +368,13 @@ var _ = Describe("ListCache", func() {
 
 			It("should download the list and match against", func() {
 				group := sut.Match("blocked1.com", []string{"gr1", "gr2"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 
 				group = sut.Match("blocked1a.com", []string{"gr1", "gr2"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 
 				group = sut.Match("blocked1a.com", []string{"gr2"})
-				Expect(group).Should(ContainElement("gr2"))
+				Expect(group).Should(HaveKey("gr2"))
 			})
 		})
 		When("Configuration has some faulty urls", func() {
@@ -254,13 +387,13 @@ var _ = Describe("ListCache", func() {
 
 			It("should download the list and match against", func() {
 				group := sut.Match("blocked1.com", []string{"gr1", "gr2"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 
 				group = sut.Match("blocked1a.com", []string{"gr1", "gr2"})
-				Expect(group).Should(ContainElements("gr1", "gr2"))
+				Expect(group).Should(SatisfyAll(HaveKey("gr1"), HaveKey("gr2")))
 
 				group = sut.Match("blocked1a.com", []string{"gr2"})
-				Expect(group).Should(ContainElement("gr2"))
+				Expect(group).Should(HaveKey("gr2"))
 			})
 		})
 		When("List will be updated", func() {
@@ -295,13 +428,13 @@ var _ = Describe("ListCache", func() {
 				Expect(sut.groupedCache.ElementCount("gr2")).Should(Equal(2))
 
 				group := sut.Match("blocked1.com", []string{"gr1", "gr2"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 
 				group = sut.Match("blocked1a.com", []string{"gr1", "gr2"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 
 				group = sut.Match("blocked1a.com", []string{"gr2"})
-				Expect(group).Should(ContainElement("gr2"))
+				Expect(group).Should(HaveKey("gr2"))
 			})
 		})
 		When("group with bigger files", func() {
@@ -310,9 +443,9 @@ var _ = Describe("ListCache", func() {
 				lines1, lines2, lines3 int
 			)
 			BeforeEach(func() {
-				file1, lines1 = createTestListFile(GinkgoT().TempDir(), 10000)
-				file2, lines2 = createTestListFile(GinkgoT().TempDir(), 15000)
-				file3, lines3 = createTestListFile(GinkgoT().TempDir(), 13000)
+				file1, lines1 = createTestListFile(GinkgoT(), GinkgoT().TempDir(), 10000)
+				file2, lines2 = createTestListFile(GinkgoT(), GinkgoT().TempDir(), 15000)
+				file3, lines3 = createTestListFile(GinkgoT(), GinkgoT().TempDir(), 13000)
 				lists = map[string][]config.BytesSource{
 					"gr1": config.NewBytesSources(file1, file2, file3),
 				}
@@ -338,10 +471,10 @@ var _ = Describe("ListCache", func() {
 			It("should match", func() {
 				Expect(sut.groupedCache.ElementCount("gr1")).Should(Equal(2))
 				group := sut.Match("inlinedomain1.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 
 				group = sut.Match("inlinedomain2.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 			})
 		})
 		When("Text file can't be parsed", func() {
@@ -358,7 +491,7 @@ var _ = Describe("ListCache", func() {
 
 			It("should still match already imported strings", func() {
 				group := sut.Match("inlinedomain1.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 			})
 		})
 		When("Text file has too many errors", func() {
@@ -385,7 +518,7 @@ var _ = Describe("ListCache", func() {
 
 			It("should still parse the domain", func() {
 				group := sut.Match("inlinedomain1.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 			})
 		})
 		When("inline regex content is defined", func() {
@@ -397,10 +530,10 @@ var _ = Describe("ListCache", func() {
 
 			It("should match", func() {
 				group := sut.Match("apple.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 
 				group = sut.Match("apple.de", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 			})
 		})
 	})
@@ -481,10 +614,10 @@ var _ = Describe("ListCache", func() {
 
 				// Verify the successful source's entries are available
 				group := sut.Match("blocked1.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"), "entries from successful source should be available")
+				Expect(group).Should(HaveKey("gr1"), "entries from successful source should be available")
 
 				group = sut.Match("blocked2.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"), "entries from successful source should be available")
+				Expect(group).Should(HaveKey("gr1"), "entries from successful source should be available")
 			})
 		})
 
@@ -513,9 +646,80 @@ var _ = Describe("ListCache", func() {
 				Expect(sut).ShouldNot(BeNil())
 
 				group := sut.Match("blocked1.com", []string{"gr1"})
-				Expect(group).Should(ContainElement("gr1"))
+				Expect(group).Should(HaveKey("gr1"))
 			})
 		})
+	})
+})
+
+var _ = Describe("ListCache.seedFromDisk", func() {
+	It("retains the disk seed when the first network refresh is interrupted", func(ctx context.Context) {
+		dir := GinkgoT().TempDir()
+		url := "http://example.com/list.txt"
+		Expect(os.WriteFile(cacheFilePath(dir, url), []byte("seeded.com\n"), 0o600)).Should(Succeed())
+
+		grouped := stringcache.NewChainedGroupedCache(
+			stringcache.NewInMemoryGroupedRegexCache(),
+			stringcache.NewInMemoryGroupedWildcardCache(),
+			stringcache.NewInMemoryGroupedStringCache(),
+		)
+
+		sut := &ListCache{
+			groupedCache: grouped,
+			refreshSem:   make(chan struct{}, 1),
+			cfg: config.SourceLoading{
+				Downloads: config.Downloader{CachePath: dir},
+			},
+			groupSources: map[string][]config.BytesSource{
+				"ads": {{Type: config.BytesSourceTypeHttp, From: url}},
+			},
+		}
+
+		sut.seedFromDisk(ctx)
+
+		Expect(sut.Match("seeded.com", []string{"ads"})).Should(HaveKey("ads"))
+		download := NewMockFileDownloader(GinkgoT())
+		body := io.MultiReader(strings.NewReader("partial.com\n"), iotest.ErrReader(io.ErrUnexpectedEOF))
+		download.On("DownloadFile", mock.Anything, url).Return(io.NopCloser(body), nil).Once()
+		sut.downloader = download
+		Expect(sut.Refresh(ctx)).To(HaveOccurred())
+		Expect(sut.Match("seeded.com", []string{"ads"})).To(HaveKey("ads"))
+		Expect(sut.Match("partial.com", []string{"ads"})).To(BeEmpty())
+	})
+
+	It("also seeds inline and file sources that share a group with an HTTP source", func(ctx context.Context) {
+		dir := GinkgoT().TempDir()
+		url := "http://example.com/list.txt"
+		Expect(os.WriteFile(cacheFilePath(dir, url), []byte("http-seeded.com\n"), 0o600)).Should(Succeed())
+
+		listFile := filepath.Join(GinkgoT().TempDir(), "local.txt")
+		Expect(os.WriteFile(listFile, []byte("file-seeded.com\n"), 0o600)).Should(Succeed())
+
+		grouped := stringcache.NewChainedGroupedCache(
+			stringcache.NewInMemoryGroupedRegexCache(),
+			stringcache.NewInMemoryGroupedWildcardCache(),
+			stringcache.NewInMemoryGroupedStringCache(),
+		)
+
+		sut := &ListCache{
+			groupedCache: grouped,
+			cfg: config.SourceLoading{
+				Downloads: config.Downloader{CachePath: dir},
+			},
+			groupSources: map[string][]config.BytesSource{
+				"ads": {
+					{Type: config.BytesSourceTypeHttp, From: url},
+					{Type: config.BytesSourceTypeFile, From: listFile},
+					{Type: config.BytesSourceTypeText, From: "inline-seeded.com"},
+				},
+			},
+		}
+
+		sut.seedFromDisk(ctx)
+
+		Expect(sut.Match("http-seeded.com", []string{"ads"})).Should(HaveKey("ads"))
+		Expect(sut.Match("file-seeded.com", []string{"ads"})).Should(HaveKey("ads"))
+		Expect(sut.Match("inline-seeded.com", []string{"ads"})).Should(HaveKey("ads"))
 	})
 })
 
@@ -527,10 +731,18 @@ func mockListSource() config.BytesSource {
 	}
 }
 
-func createTestListFile(dir string, totalLines int) (string, int) {
+// testFailer is satisfied by both *testing.B and GinkgoT().
+type testFailer interface {
+	Helper()
+	Fatal(args ...any)
+}
+
+func createTestListFile(tb testFailer, dir string, totalLines int) (string, int) {
+	tb.Helper()
+
 	file, err := os.CreateTemp(dir, "blocky")
 	if err != nil {
-		log.Log().Fatal(err)
+		tb.Fatal(err)
 	}
 
 	w := bufio.NewWriter(file)
@@ -538,7 +750,12 @@ func createTestListFile(dir string, totalLines int) (string, int) {
 		fmt.Fprintln(w, uuid.NewString()+".com")
 	}
 
-	Expect(w.Flush()).Should(Succeed())
+	// close the file even if flushing fails, and report both errors
+	flushErr := w.Flush()
+	closeErr := file.Close()
+	if err := errors.Join(flushErr, closeErr); err != nil {
+		tb.Fatal(err)
+	}
 
 	return file.Name(), totalLines
 }

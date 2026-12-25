@@ -1,4 +1,4 @@
-.PHONY: all clean generate build test e2e-test e2e-test-coverage lint run fmt docker-build help check-tools
+.PHONY: all clean generate generate-check build test fuzz e2e-test e2e-test-coverage lint run fmt docker-build help check-tools
 .DEFAULT_GOAL:=help
 
 VERSION?=$(shell git describe --always --tags)
@@ -23,9 +23,23 @@ GO_BUILD_LD_FLAGS:=\
 GO_BUILD_OUTPUT:=$(BIN_OUT_DIR)/$(BINARY_NAME)$(BINARY_SUFFIX)
 
 # define version of golangci-lint here. If defined in tools.go, go mod perfoms automatically downgrade to older version which doesn't work with golang >=1.18
-GOLANG_LINT_VERSION=v2.11.3
+GOLANG_LINT_VERSION=v2.15.0
 
 GINKGO_PROCS?=
+GINKGO_UNIT?=go tool ginkgo --skip-package=./e2e -r
+
+# Fuzzing. Fuzz target seed corpora run as ordinary tests on every `make test`;
+# this is the opt-in discovery mode that actively generates new inputs. `go test
+# -fuzz` only fuzzes one target in one package per invocation, so `make fuzz`
+# loops over every Fuzz* target in FUZZ_PKGS, time-boxing each at FUZZ_TIME.
+FUZZ_TIME?=30s
+FUZZ_PKGS?=./config ./util ./lists/parsers ./cache/stringcache
+
+# Parallelism for e2e tests. e2e specs are dominated by container startup and
+# health-check waits rather than CPU, so oversubscribing beyond the core count
+# improves wall-clock time. Defaults to -p (one process per core) for local
+# runs; CI overrides this to oversubscribe the runner.
+GINKGO_E2E_PROCS?=-p
 
 export PATH=$(shell go env GOPATH)/bin:$(shell echo $$PATH)
 
@@ -61,6 +75,11 @@ else
 	go generate ./...
 endif
 
+generate-check: check-go ## Verify generated files (mocks, enums, config schema) are up to date
+	go tool mockery
+	go generate ./...
+	@git diff --exit-code || { echo "generated files are out of date; run 'make generate' and commit the result"; exit 1; }
+
 build: check-go generate ## Build binary
 	go build $(GO_BUILD_FLAGS) -ldflags="$(GO_BUILD_LD_FLAGS)" -o $(GO_BUILD_OUTPUT)
 ifdef BIN_USER
@@ -68,24 +87,42 @@ ifdef BIN_USER
 	chown $(BIN_USER) $(GO_BUILD_OUTPUT)
 endif
 ifdef BIN_AUTOCAB
-	$(info setting cap_net_bind_service to $(GO_BUILD_OUTPUT))
-	setcap 'cap_net_bind_service=+ep' $(GO_BUILD_OUTPUT)
+	$(info setting cap_net_bind_service (permitted) on $(GO_BUILD_OUTPUT))
+	setcap 'cap_net_bind_service=+p' $(GO_BUILD_OUTPUT)
 endif
 
 test: check-go ## run tests
-	go tool ginkgo --label-filter="!e2e" --coverprofile=coverage.txt --covermode=atomic --cover -r ${GINKGO_PROCS}
+	$(GINKGO_UNIT) --label-filter="!e2e" --coverprofile=coverage.txt --covermode=atomic --cover ${GINKGO_PROCS} --timeout 5m --flake-attempts=1
 	go tool cover -html coverage.txt -o coverage.html
 
-e2e-test: check-go check-docker ## run e2e tests
+fuzz: check-go ## run each fuzz target for FUZZ_TIME (default 30s); e.g. make fuzz FUZZ_TIME=2m
+	@set -e; \
+	for pkg in $(FUZZ_PKGS); do \
+		for target in $$(go test -list '^Fuzz' $$pkg | grep '^Fuzz'); do \
+			echo "==> fuzzing $$target in $$pkg for $(FUZZ_TIME)"; \
+			go test -run '^$$' -fuzz "^$$target$$" -fuzztime $(FUZZ_TIME) $$pkg; \
+		done; \
+	done
+
+.PHONY: e2e-image
+e2e-image: BUILD_TIME := $(BUILD_TIME)
+e2e-image: check-go check-docker
+ifdef E2E_PREBUILD
+	$(MAKE) build GO_SKIP_GENERATE=1 CGO_ENABLED=0 GO_BUILD_FLAGS="-tags static" \
+		VERSION=blocky-e2e BUILD_TIME=$(BUILD_TIME) BIN_OUT_DIR=$(BIN_OUT_DIR)/e2e
+endif
 	docker buildx build \
+		$(if $(E2E_PREBUILD),--build-arg BINARY_STAGE=prebuilt -f Dockerfile) \
 		--build-arg VERSION=blocky-e2e \
 		--build-arg BUILD_TIME=${BUILD_TIME} \
 		--build-arg GOPROXY \
 		--network=host \
 		-o type=docker \
 		-t blocky-e2e \
-		.
-	go tool ginkgo -p --label-filter="e2e" --timeout 15m --flake-attempts 1 e2e
+		$(if $(E2E_PREBUILD),$(BIN_OUT_DIR)/e2e,.)
+
+e2e-test: e2e-image ## run e2e tests
+	go tool ginkgo ${GINKGO_E2E_PROCS} --label-filter="e2e" --timeout 15m --flake-attempts 1 e2e
 
 e2e-test-coverage: check-go check-docker ## run e2e tests with code coverage
 	@echo "Building coverage-instrumented Docker image..."
@@ -103,7 +140,7 @@ e2e-test-coverage: check-go check-docker ## run e2e tests with code coverage
 	@rm -rf coverage/e2e/*
 	@chmod 777 coverage/e2e
 	BLOCKY_IMAGE=blocky-e2e-coverage GOCOVERDIR=$(PWD)/coverage/e2e \
-		go tool ginkgo -p --label-filter="e2e" --timeout 15m --flake-attempts 1 e2e
+		go tool ginkgo ${GINKGO_E2E_PROCS} --label-filter="e2e" --timeout 15m --flake-attempts 1 e2e
 	@echo "Converting coverage data..."
 	go tool covdata textfmt -i=./coverage/e2e -o=coverage/e2e-coverage.out
 	@echo ""
@@ -139,7 +176,7 @@ e2e-test-coverage: check-go check-docker ## run e2e tests with code coverage
 	@echo "  - Text: go tool cover -func=coverage/e2e-coverage.out"
 
 race: check-go ## run tests with race detector
-	go tool ginkgo --label-filter="!e2e" --race -r ${GINKGO_PROCS}
+	$(GINKGO_UNIT) --label-filter="!e2e" --race ${GINKGO_PROCS}
 
 lint: check-go fmt ## run golangcli-lint checks
 	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANG_LINT_VERSION) run --timeout 5m

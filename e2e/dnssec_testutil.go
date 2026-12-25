@@ -16,6 +16,9 @@ type DNSSECTestData struct {
 	RRSIG      *dns.RRSIG
 	DNSKEY     *dns.DNSKEY
 	PrivateKey *ecdsa.PrivateKey
+
+	// DNSKEY RRSIG (self-signed per RFC 4035 §5.2)
+	DNSKEYRRSIG *dns.RRSIG
 }
 
 // DNSSECChainData holds a complete DNSSEC chain with parent and child zones
@@ -94,10 +97,10 @@ func GenerateValidDNSSEC(zone, hostname, ipAddr string) (*DNSSECTestData, error)
 	}
 	sig.TypeCovered = dns.TypeA
 	sig.Algorithm = dns.ECDSAP256SHA256
-	sig.Labels = uint8(dns.CountLabel(aRecord.Hdr.Name))
+	sig.Labels = uint8(dns.CountLabel(aRecord.Hdr.Name)) //nolint:gosec // DNS label count is bounded by protocol (max 127)
 	sig.OrigTtl = aRecord.Hdr.Ttl
-	sig.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix())
-	sig.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())
+	sig.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix()) //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
+	sig.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())       //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
 	sig.KeyTag = key.KeyTag()
 	sig.SignerName = key.Hdr.Name
 
@@ -106,45 +109,65 @@ func GenerateValidDNSSEC(zone, hostname, ipAddr string) (*DNSSECTestData, error)
 		return nil, fmt.Errorf("failed to sign A record: %w", err)
 	}
 
+	dnskeySig, err := selfSignDNSKEY(key, privkey)
+	if err != nil {
+		return nil, err
+	}
+
 	return &DNSSECTestData{
-		ARecord:    aRecord,
-		RRSIG:      sig,
-		DNSKEY:     key,
-		PrivateKey: privkey,
+		ARecord:     aRecord,
+		RRSIG:       sig,
+		DNSKEY:      key,
+		PrivateKey:  privkey,
+		DNSKEYRRSIG: dnskeySig,
 	}, nil
 }
 
+// selfSignDNSKEY returns the RRSIG that key makes over the DNSKEY RRset that holds it alone. A
+// zone publishes its DNSKEY RRset with such an RRSIG, and a validator takes the RRset of a trust
+// anchor zone only with one made by an anchored key (RFC 4035 §5).
+func selfSignDNSKEY(key *dns.DNSKEY, privkey *ecdsa.PrivateKey) (*dns.RRSIG, error) {
+	sig := new(dns.RRSIG)
+	sig.Hdr = dns.RR_Header{
+		Name:   key.Hdr.Name,
+		Rrtype: dns.TypeRRSIG,
+		Class:  dns.ClassINET,
+		Ttl:    key.Hdr.Ttl,
+	}
+	sig.TypeCovered = dns.TypeDNSKEY
+	sig.Algorithm = key.Algorithm
+	sig.Labels = uint8(dns.CountLabel(key.Hdr.Name)) //nolint:gosec // DNS label count is bounded by protocol (max 127)
+	sig.OrigTtl = key.Hdr.Ttl
+	sig.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix()) //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
+	sig.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())       //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
+	sig.KeyTag = key.KeyTag()
+	sig.SignerName = key.Hdr.Name
+
+	if err := sig.Sign(privkey, []dns.RR{key}); err != nil {
+		return nil, fmt.Errorf("failed to sign DNSKEY: %w", err)
+	}
+
+	return sig, nil
+}
+
 // GenerateMismatchedDNSSEC generates DNSSEC data where RRSIG and DNSKEY don't match
-// The A record is signed with keyA, but a different keyB is returned for DNSKEY queries
-//
-//nolint:mnd // Test helper function with DNS TTL and key size constants
-func GenerateMismatchedDNSSEC(zone, hostname, ipAddr string) (*DNSSECTestData, *dns.DNSKEY, error) {
+// The A record is signed with keyA, but a different keyB, with the RRSIG that it makes over its
+// own DNSKEY RRset, is returned for DNSKEY queries
+func GenerateMismatchedDNSSEC(zone, hostname, ipAddr string) (signed, wrongKey *DNSSECTestData, err error) {
 	// Generate the first key and sign with it
-	validData, err := GenerateValidDNSSEC(zone, hostname, ipAddr)
+	signed, err = GenerateValidDNSSEC(zone, hostname, ipAddr)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Generate a second, different DNSKEY
-	wrongKey := new(dns.DNSKEY)
-	wrongKey.Hdr = dns.RR_Header{
-		Name:   zone,
-		Rrtype: dns.TypeDNSKEY,
-		Class:  dns.ClassINET,
-		Ttl:    3600,
-	}
-	wrongKey.Flags = 257
-	wrongKey.Protocol = 3
-	wrongKey.Algorithm = dns.ECDSAP256SHA256
-
-	// Generate different keypair
-	_, err = wrongKey.Generate(256)
+	// Generate a second, different DNSKEY of the zone
+	wrongKey, err = GenerateValidDNSSEC(zone, hostname, ipAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to generate wrong DNSKEY: %w", err)
 	}
 
 	// Return the valid data (signed with keyA) and the wrong key (keyB)
-	return validData, wrongKey, nil
+	return signed, wrongKey, nil
 }
 
 // GenerateDNSSECChain generates a complete DNSSEC chain with parent and child zones
@@ -221,10 +244,10 @@ func GenerateDNSSECChain(parentZone, childZone, hostname, ipAddr string) (*DNSSE
 	}
 	dsRRSIG.TypeCovered = dns.TypeDS
 	dsRRSIG.Algorithm = dns.ECDSAP256SHA256
-	dsRRSIG.Labels = uint8(dns.CountLabel(chain.DS.Hdr.Name))
+	dsRRSIG.Labels = uint8(dns.CountLabel(chain.DS.Hdr.Name)) //nolint:gosec // DNS label count is bounded by protocol (max 127)
 	dsRRSIG.OrigTtl = chain.DS.Hdr.Ttl
-	dsRRSIG.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix())
-	dsRRSIG.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())
+	dsRRSIG.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix()) //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
+	dsRRSIG.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())       //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
 	dsRRSIG.KeyTag = parentKey.KeyTag()
 	dsRRSIG.SignerName = parentZone
 
@@ -257,10 +280,10 @@ func GenerateDNSSECChain(parentZone, childZone, hostname, ipAddr string) (*DNSSE
 	}
 	aRRSIG.TypeCovered = dns.TypeA
 	aRRSIG.Algorithm = dns.ECDSAP256SHA256
-	aRRSIG.Labels = uint8(dns.CountLabel(aRecord.Hdr.Name))
+	aRRSIG.Labels = uint8(dns.CountLabel(aRecord.Hdr.Name)) //nolint:gosec // DNS label count is bounded by protocol (max 127)
 	aRRSIG.OrigTtl = aRecord.Hdr.Ttl
-	aRRSIG.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix())
-	aRRSIG.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())
+	aRRSIG.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix()) //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
+	aRRSIG.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())       //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
 	aRRSIG.KeyTag = childKey.KeyTag()
 	aRRSIG.SignerName = childZone
 
@@ -281,10 +304,10 @@ func GenerateDNSSECChain(parentZone, childZone, hostname, ipAddr string) (*DNSSE
 	}
 	childDNSKEYRRSIG.TypeCovered = dns.TypeDNSKEY
 	childDNSKEYRRSIG.Algorithm = dns.ECDSAP256SHA256
-	childDNSKEYRRSIG.Labels = uint8(dns.CountLabel(childKey.Hdr.Name))
+	childDNSKEYRRSIG.Labels = uint8(dns.CountLabel(childKey.Hdr.Name)) //nolint:gosec // DNS label count is bounded by protocol (max 127)
 	childDNSKEYRRSIG.OrigTtl = childKey.Hdr.Ttl
-	childDNSKEYRRSIG.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix())
-	childDNSKEYRRSIG.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())
+	childDNSKEYRRSIG.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix()) //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
+	childDNSKEYRRSIG.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())       //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
 	childDNSKEYRRSIG.KeyTag = childKey.KeyTag()
 	childDNSKEYRRSIG.SignerName = childZone
 
@@ -305,10 +328,10 @@ func GenerateDNSSECChain(parentZone, childZone, hostname, ipAddr string) (*DNSSE
 	}
 	parentDNSKEYRRSIG.TypeCovered = dns.TypeDNSKEY
 	parentDNSKEYRRSIG.Algorithm = dns.ECDSAP256SHA256
-	parentDNSKEYRRSIG.Labels = uint8(dns.CountLabel(parentKey.Hdr.Name))
+	parentDNSKEYRRSIG.Labels = uint8(dns.CountLabel(parentKey.Hdr.Name)) //nolint:gosec // DNS label count is bounded by protocol (max 127)
 	parentDNSKEYRRSIG.OrigTtl = parentKey.Hdr.Ttl
-	parentDNSKEYRRSIG.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix())
-	parentDNSKEYRRSIG.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())
+	parentDNSKEYRRSIG.Expiration = uint32(time.Now().Add(30 * 24 * time.Hour).Unix()) //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
+	parentDNSKEYRRSIG.Inception = uint32(time.Now().Add(-1 * time.Hour).Unix())       //nolint:gosec // DNSSEC uses uint32 timestamps per RFC 4034
 	parentDNSKEYRRSIG.KeyTag = parentKey.KeyTag()
 	parentDNSKEYRRSIG.SignerName = parentZone
 

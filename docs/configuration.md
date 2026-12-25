@@ -1,12 +1,79 @@
 # Configuration
 
 This chapter describes all configuration options in `config.yaml`. You can download a reference file with all
-configuration properties as [JSON](config.yml).
+configuration properties as [YAML](config.yml). A matching [JSON schema](config.schema.json) is also available for
+editor autocomplete and validation (see [Editor support and validation](#editor-support-and-validation)).
 
 ??? example "reference configuration file"
 
     ```yaml
-    --8<-- "docs/config.yml"
+    --8<-- "config.yml"
+    ```
+
+## Editor support and validation
+
+Blocky ships a [JSON schema](https://raw.githubusercontent.com/0xERR0R/blocky/main/docs/config.schema.json)
+generated from its configuration types. Editors with the
+[YAML Language Server](https://github.com/redhat-developer/yaml-language-server)
+(for example VS Code with the *YAML* extension) use it for autocomplete,
+inline documentation and validation. Add this modeline to the top of your
+`config.yml`:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/0xERR0R/blocky/main/docs/config.schema.json
+```
+
+The same schema is used by `blocky validate`, which reports unknown keys and
+invalid values with their field path. Schema validation is a structural
+first pass; blocky still performs its full semantic checks when loading the
+configuration.
+
+## Multiple configuration files
+
+Instead of a single file, `--config` can point to a **folder**. Blocky then loads every `*.yml` and `*.yaml`
+file in that folder (subfolders included) and merges them into one configuration:
+
+- Files are applied in **lexical (alphabetical) path order** — use number prefixes like `00_base.yml`,
+  `10_local.yml` to make the order explicit. Blocky logs the merge order at startup.
+- **Mappings merge recursively**: keys from later files are added; keys present on both sides merge field by
+  field.
+- **Everything else is replaced**: when several files set the same scalar or list, the last file wins,
+  wholesale. Lists are never concatenated.
+- Duplicate keys *within one file* are still an error, and each file must be valid YAML on its own
+  (YAML anchors and aliases work within a file, but not across files). A file may contain multiple
+  `---`-separated documents; they merge in document order, like separate files.
+
+!!! example
+
+    `config/00_base.yml` — checked into your repo:
+
+    ```yaml
+    upstreams:
+      groups:
+        default:
+          - 9.9.9.9
+      strategy: parallel_best
+    ```
+
+    `config/10_local.yml` — host-specific overlay:
+
+    ```yaml
+    upstreams:
+      groups:
+        192.168.0.0/16:
+          - 1.1.1.1
+    ```
+
+    Effective configuration:
+
+    ```yaml
+    upstreams:
+      groups:
+        default:
+          - 9.9.9.9
+        192.168.0.0/16:
+          - 1.1.1.1
+      strategy: parallel_best
     ```
 
 ## Basic configuration
@@ -36,6 +103,8 @@ All values in this section are optional.
 | ports.http    | One or more [IP]:Port |               | Listen address for HTTP used for prometheus metrics, pprof, REST API, DoH... Example: `4000`, `:4000`, `192.168.0.1:4000`, `[4000, "[::1]:4000"]` |
 | ports.https   | One or more [IP]:Port |               | Listen address for HTTPS used for prometheus metrics, pprof, REST API, DoH... Example: `443`, `:443`, `192.168.0.1:443`, `[443, "[::1]:443"]`     |
 | ports.dohPath | string                | /dns-query    | URL path for DoH queries.                                                                                                                         |
+| ports.freeBind | bool                 | false         | Allow binding the DNS/DoT listeners to addresses not yet assigned to an interface (Linux only, via `IP_FREEBIND`; e.g. Tailscale/WireGuard/VRRP). No effect on wildcard binds; ignored with a warning on non-Linux. |
+| ports.proxyProtocol | list | _empty_ | TCP listener families (any of `dns`, `http`, `https`, `tls`) that must require a HAProxy PROXY protocol header. Enable only when the listener is reachable only through a trusted proxy. |
 
 !!! example
 
@@ -47,18 +116,36 @@ All values in this section are optional.
         - 80
         - 4000
       https: 443
+      dohPath: /my-custom-dns-query
+      proxyProtocol:
+        - https
+        - tls
     ```
+
+A client that pads its query over DoT or DoH (the EDNS Padding option,
+[RFC 7830](https://www.rfc-editor.org/rfc/rfc7830)) gets a padded reply: Blocky pads it to a multiple of 468 octets
+([RFC 8467 §4.1](https://www.rfc-editor.org/rfc/rfc8467#section-4.1)). Over DoT the padded reply stays within the
+payload size that the query advertises ([RFC 7830 §4](https://www.rfc-editor.org/rfc/rfc7830#section-4)): where the
+next multiple of 468 is beyond that size the reply is padded up to it, and a reply that has no room for the option is
+not padded. Over DoH that size is ignored ([RFC 8484 §6](https://www.rfc-editor.org/rfc/rfc8484#section-6)). Replies
+over plain DNS are not padded, and neither are replies over DoH when the request reached Blocky over plain HTTP, for
+example behind a proxy that ends TLS ([RFC 7830 §6](https://www.rfc-editor.org/rfc/rfc7830#section-6)).
 
 ## Logging configuration
 
 All logging options are optional.
 
-| Parameter     | Type                                   | Default value | Description                                                                                                                                       |
-| ------------- | -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| log.level     | enum (trace, debug, info, warn, error) | info          | Log level                                                                                                                                         |
-| log.format    | enum (text, json)                      | text          | Log format (text or json).                                                                                                                        |
-| log.timestamp | bool                                   | true          | Log timestamps (true or false).                                                                                                                   |
-| log.privacy   | bool                                   | false         | Obfuscate log output (replace all alphanumeric characters with \*) for user sensitive data like request domains or responses to increase privacy. |
+| Parameter           | Type                                   | Default value | Description                                                                                                                                       |
+| ------------------- | -------------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| log.level           | enum (trace, debug, info, warn, error) | info          | Log level                                                                                                                                         |
+| log.format          | enum (text, json)                      | text          | Log format (text or json).                                                                                                                        |
+| log.target          | enum (stdout, stderr, syslog)          | stdout        | Where log entries are written. `syslog` logs each entry at the priority matching its level.                                                       |
+| log.syslog.network  | string                                 |               | Empty for the local syslog socket, otherwise `udp` or `tcp`.                                                                                      |
+| log.syslog.address  | string                                 |               | `host:port` of the syslog server. Requires `network`.                                                                                             |
+| log.syslog.tag      | string                                 | blocky        | Tag each entry is logged under.                                                                                                                   |
+| log.syslog.facility | enum (daemon, user, local0-local7)     | daemon        | Syslog facility.                                                                                                                                  |
+| log.timestamp       | bool                                   | true          | Log timestamps (true or false).                                                                                                                   |
+| log.privacy         | bool                                   | false         | Obfuscate log output (replace all alphanumeric characters with \*) for user sensitive data like request domains or responses to increase privacy. |
 
 !!! example
 
@@ -69,6 +156,24 @@ All logging options are optional.
       timestamp: false
       privacy: true
     ```
+
+!!! example "logging to syslog"
+
+    ```yaml
+    log:
+      target: syslog
+      syslog:
+        tag: blocky
+        facility: daemon
+    ```
+
+    Entries are mapped to syslog priorities: `error` to `err`, `warn` to `warning`,
+    `info` to `info`, `debug` and `trace` to `debug`, and `fatal` and `panic` to `crit`.
+    Each record carries the message alone: syslog supplies the timestamp and the
+    severity itself, so `log.timestamp` is ignored and the level is not repeated in
+    the text. Use `format: json` if you want the level in the message as well.
+    Only the server logs to syslog: CLI commands such as `blocky query` still print
+    to the terminal.
 
 ## Init Strategy
 
@@ -95,6 +200,14 @@ This applies to all of them. The default strategy is blocking.
 
 For `init.strategy`, the "init" is testing the given resolvers for each group. The potentially fatal error, depending on the strategy, is if a group has no functional resolvers.
 
+Blocky pads every query that it sends to an upstream over DoT, DoH or DoQ to a multiple of 128 octets (the EDNS Padding
+option, [RFC 8467 §4.1](https://www.rfc-editor.org/rfc/rfc8467#section-4.1)), also the queries that it makes itself,
+such as those for the address of an upstream and those of DNSSEC validation. Over DoT a padded query stays within the
+payload size that it advertises ([RFC 7830 §4](https://www.rfc-editor.org/rfc/rfc7830#section-4)); over DoH and DoQ
+that size is ignored ([RFC 8484 §6](https://www.rfc-editor.org/rfc/rfc8484#section-6),
+[RFC 9250 §4.6](https://www.rfc-editor.org/rfc/rfc9250#section-4.6)). Queries over plain DNS are not padded
+([RFC 7830 §6](https://www.rfc-editor.org/rfc/rfc7830#section-6)).
+
 ### Upstream Groups
 
 To resolve a DNS query, blocky needs external public or private DNS resolvers. Blocky supports DNS resolvers with
@@ -111,16 +224,20 @@ following network protocols (net part of the resolver URL):
     Per default blocky uses the `parallel_best` upstream strategy where blocky picks 2 random resolvers from the list for each query and
     returns the answer from the fastest one.
 
-Each resolver must be defined as a string in following format: `[net:]host:[port][/path][#commonName]`.
+Each resolver must be defined as a string in following format: `[net:]host[:port][/path][#commonName]`.
 
 | Parameter  | Type                             | Mandatory | Default value                                     |
 | ---------- | -------------------------------- | --------- | ------------------------------------------------- |
 | net        | enum (tcp+udp, tcp-tls, https or quic) | no        | tcp+udp                                                          |
 | host       | IP or hostname                         | yes       |                                                                  |
 | port       | int (1 - 65535)                        | no        | 53 for udp/tcp, 853 for tcp-tls and quic, 443 for https         |
+| path       | string                                 | no        | only relevant for https (DoH); ignored for other protocols       |
 | commonName | string                           | no        | the host value                                    |
 
 The `commonName` parameter overrides the expected certificate common name value used for verification.
+
+The `path` parameter is only used by the `https` (DoH) protocol, where it is the URL path of the
+DNS endpoint (for example `/dns-query`). It is accepted but ignored for all other protocols.
 
 #### DNS Stamp Format
 
@@ -248,6 +365,36 @@ Currently available strategies:
   Although the `random` strategy might be slower than the `parallel_best` strategy, it offers more privacy since each request is sent to a single upstream.
 - `strict`: blocky forwards the request in a strict order. If the first upstream does not respond, the second is asked, and so on.
 
+An upstream that answers with a failure has failed for the query, like one that does not respond, whatever protocol
+it is asked over: `parallel_best` waits for the other upstream of the race, `random` and `strict` ask the next one,
+and the weighting of `parallel_best` and `random` makes the upstream less likely to be chosen for the next hour. A
+failure is a reply with SERVFAIL, REFUSED or any other RCODE than NOERROR, NXDOMAIN and YXDOMAIN. If none of the
+upstreams that were asked has an answer, the client gets such a reply, with its RCODE and its extended DNS errors:
+that of the upstream that comes first in the configuration of the group, of those that sent one, whichever of them
+answered first. An RCODE above 15, such as BADVERS or BADCOOKIE, is about the exchange between Blocky and the
+upstream ([RFC 6891 §6.1.1](https://www.rfc-editor.org/rfc/rfc6891#section-6.1.1)): the client gets SERVFAIL for
+it. An upstream that answers the test query at startup with SERVFAIL or with such an RCODE counts as not functional
+(see `upstreams.init.strategy`), whatever protocol it is asked over. With another failure it does not: the test
+asks for `example.com`, a name that the upstream may not be there for, and a reply such as REFUSED says that about
+the query and not about the server.
+
+Blocky reads the reply of an upstream and writes it anew for the client. A reply that it cannot write, such as one
+with an HTTPS or SVCB record whose `alpn` holds an empty identifier, is answered with SERVFAIL and is not cached.
+
+!!! warning
+
+    An upstream that blocks a name by answering REFUSED (another Blocky with `blockType: refused`, AdGuard Home in its
+    `refused` mode) is not final next to an upstream that answers: `strict` asks the next upstream for the blocked
+    name, `parallel_best` and `random` take another upstream's answer, and the upstream that blocks is chosen far less
+    often for an hour after each block. A REFUSED says that this server does not answer the query
+    ([RFC 9520 §2](https://www.rfc-editor.org/rfc/rfc9520#section-2)), not that the name must not resolve.
+
+    With another upstream in its group, a filter that blocks with an answer (NXDOMAIN or the zero address) is final
+    only with `strict`, only as the first upstream of the group, and only while it responds: `parallel_best` returns
+    the answer of whichever of the upstreams it picks is faster, and `random` asks the filter for only some of the
+    queries. For a filter that is final with every strategy, make it the only upstream of its group, or block in this
+    Blocky.
+
 !!! example
 
     ```yaml
@@ -264,12 +411,17 @@ Currently available strategies:
 These DNS servers are used to resolve upstream DoH and DoT servers that are specified as host names, and list domains.
 It is useful if no system DNS resolver is configured, and/or to encrypt the bootstrap queries.
 
-| Parameter | Type                 | Mandatory                   | Default value | Description                          |
-| --------- | -------------------- | --------------------------- | ------------- | ------------------------------------ |
-| upstream  | Upstream (see above) | no                          |               |                                      |
-| ips       | List of IPs          | yes, if upstream is DoT/DoH |               | Only valid if upstream is DoH or DoT |
+| Parameter  | Type                 | Mandatory                   | Default value | Description                                                                  |
+| ---------- | -------------------- | --------------------------- | ------------- | ---------------------------------------------------------------------------- |
+| upstream   | Upstream (see above) | no                          |               |                                                                              |
+| ips        | List of IPs          | yes, if upstream is DoT/DoH |               | Only valid if upstream is DoH or DoT                                         |
+| resolvFile | string (file path)   | no                          |               | Read nameservers from a `resolv.conf`(5) file and use them as bootstrap DNS. Cannot be combined with `upstream`/`ips` in the same entry |
 
 When using an upstream specified by IP, and not by hostname, you can write only the upstream and skip `ips`.
+
+If `bootstrapDns` is not set, blocky uses the operating system's resolver (`/etc/resolv.conf` on Linux). On systems where the
+DHCP-provided resolvers live elsewhere (for example OpenWrt writes them to `/tmp/resolv.conf.auto`), use a `resolvFile` entry to
+point blocky at the right file. The file is parsed once at startup; its `nameserver` entries are used as plain-DNS bootstrap servers.
 
 !!! note
 
@@ -283,6 +435,8 @@ When using an upstream specified by IP, and not by hostname, you can write only 
             ips:
             - 123.123.123.123
           - upstream: https://234.234.234.234/dns-query
+          # read the DHCP-provided resolvers from a file (e.g. OpenWrt)
+          - resolvFile: /tmp/resolv.conf.auto
     ```
 
 ## Filtering
@@ -299,6 +453,155 @@ types, all queries with these types will be dropped (empty answer will be return
     ```
 
 This configuration will drop all 'AAAA' (IPv6) queries.
+
+When `AAAA` is filtered, Blocky additionally strips the `ipv6hint` SvcParam from `HTTPS` and `SVCB`
+(RFC 9460) answers. Without this, clients could still discover and connect to IPv6 endpoints
+advertised in those records, bypassing the `AAAA` filter. Other SvcParams (e.g. `alpn`, `ipv4hint`)
+are left untouched. Because stripping a hint changes the record, any DNSSEC signature on the
+affected `HTTPS`/`SVCB` record is removed and the `AD` (authenticated data) flag is cleared for
+that response.
+
+## DNS rebinding protection
+
+In a DNS rebinding attack, an attacker-controlled domain first resolves to a public IP, then
+re-resolves to a private address, letting a victim's browser reach devices on the local network
+under the attacker's origin. When this protection is enabled, blocky drops any answer from the
+general upstream resolvers that contains a non-public IP address — in `A`/`AAAA` records or in
+`ipv4hint`/`ipv6hint` SvcParams of `HTTPS`/`SVCB` records, in any section of the response
+(answer, authority or additional) — and returns an empty `NOERROR` response instead (visible as
+response type `REBIND` with reason `REBIND (rebinding protection)` in query logs and metrics;
+the offending IP is logged at debug level). Rebinding hits count as **blocked** in the
+[statistics](#statistics), and are reported to clients as Extended DNS Error `15 (Blocked)`.
+**Disabled by default.**
+
+!!! note "Upgrading"
+
+    Rebinding hits previously used the `FILTERED` response type. Query log rows written before
+    the upgrade keep the old value, so a dashboard grouping by response type shows `FILTERED` and
+    `REBIND` side by side for the retention period. The same applies to Prometheus counters,
+    which are labelled per response type.
+
+The following ranges are considered non-public:
+
+| Range                                           | Description             |
+| ----------------------------------------------- | ----------------------- |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | IPv4 private (RFC 1918) |
+| `fc00::/7`                                      | IPv6 unique local       |
+| `127.0.0.0/8`, `::1`                            | loopback                |
+| `169.254.0.0/16`, `fe80::/10`                   | link-local              |
+| `0.0.0.0`, `::`                                 | unspecified             |
+
+Answers from [conditional upstreams](#conditional-dns-resolution), custom DNS and the hosts file
+are never inspected, so internal zones served by trusted internal resolvers keep working without
+any extra configuration. One exception: a `customDNS` entry of type `CNAME` resolves its target
+through the regular chain (see [CNAME resolution](#cname-resolution)), so if the target resolves
+to a private IP via the general upstreams (e.g. a DDNS name pointing into the LAN), that lookup
+is inspected and the entry silently loses its address records — add the CNAME **target** name to
+the allowlist to keep it working. Note that all `upstreams.groups` — **including client-specific
+groups** — count as general upstream resolvers and are inspected; to serve an internal zone from
+an internal resolver, use a conditional mapping instead of a client-keyed group. Lookups blocky
+performs for its own operation (e.g. resolving `blocking.clientGroupsBlock` FQDN client
+identifiers) are exempt from the protection.
+
+For split-horizon domains that legitimately resolve to private IPs via the public upstreams, add
+them to the allowlist. Entries match the domain itself and all of its subdomains; matching is
+done on the name of the inspected query, so a `CNAME` inside an upstream answer pointing at an
+allowlisted name does not bypass the protection (for `customDNS` `CNAME` entries the inspected
+query is the lookup of the CNAME target, so allowlist the **target** name, not the entry's
+name). Rewrite rules do not affect matching: a `customDNS.rewrite` or `conditional.rewrite`
+target is used only for that resolver's own lookup and is never handed down the chain, so
+allowlist the name the client asks for. Entries must be plain domain names: wildcards
+(`*.example.com`), regexes and whitespace are rejected at startup, and internationalized domains
+must be given in punycode (`xn--…`) form.
+
+!!! example
+
+    ```yaml
+    rebindingProtection:
+      enable: true
+      allowedDomains:
+        - intranet.example.com
+    ```
+
+!!! note
+
+    The protection runs above the cache: the upstream answer is cached unchanged for its
+    regular TTL, and every cache hit is re-inspected, so repeat queries for a blocked domain
+    keep showing `REBIND`. This also covers cache entries synchronized from other instances
+    through [redis](#redis). Answers from trusted local sources (conditional upstreams,
+    special-use domains) are never written to the cache, so they cannot resurface as cached
+    upstream answers and become subject to inspection.
+
+    The protection does not cover NAT64/DNS64 setups: an IPv6 answer embedding a private IPv4
+    address under a NAT64 prefix (e.g. `64:ff9b::192.168.1.1`) is not detected, and answers
+    synthesized by blocky's own [DNS64](#dns64) resolver are not inspected at all (the internal
+    `A` lookup they are derived from enters the resolver chain below the protection). On
+    networks with a NAT64 gateway, DNS rebinding via synthesized IPv6 answers is therefore not
+    prevented.
+
+## Rate limiting per client IP
+
+Blocky can enforce a per-client query rate limit at the head of the resolver chain. **Disabled by default.** This is _not_ a DDoS defense — for that, run [fail2ban](https://www.fail2ban.org/) or [crowdsec](https://www.crowdsec.net/) at the firewall, which can drop traffic before it reaches Blocky. The limiter is intended for misbehaving clients, runaway scripts, and the kind of low-volume amplification that can enroll a public Blocky instance in someone else's DNS reflection attack ([issue #1135](https://github.com/0xERR0R/blocky/issues/1135)).
+
+When a client exceeds its bucket, the query is **dropped silently** (no UDP response, no DNS error) so that amplification ratio against a spoofed-source attacker is zero. A WARN log line is emitted (throttled to ≤ 1 line per bucket per second) so fail2ban can match against it.
+
+An HTTP request cannot be left without a response. Over DoH and for `/api/query`, a dropped query gets the status `429 Too Many Requests` ([RFC 6585 §4](https://www.rfc-editor.org/rfc/rfc6585#section-4)) and no DNS message; it is logged and counted like every dropped query.
+
+### Configuration
+
+```yaml
+rateLimit:
+  enable: true
+  rate: 50           # avg queries per second per client
+  burst: 100         # optional, default rate × 2; must be >= rate
+  ipv4Prefix: 32     # default: aggregate by /32 (one IP = one client)
+  ipv6Prefix: 64     # default: aggregate by /64 (one subscriber prefix)
+  allowlist:
+    - 127.0.0.1/32   # localhost (recommended if /api/query is used)
+    - ::1/128
+    - 10.0.0.0/8
+    - 192.168.0.0/16
+```
+
+The limiter is a **token bucket** per client. Tokens refill at `rate` per second, capped at `burst`. Each query that reaches the resolver chain consumes one token (a message refused before it takes none: see [Queries that Blocky refuses](#queries-that-blocky-refuses)). When the bucket is empty, the query is dropped.
+
+- `rate` is the long-run sustained limit in queries/second.
+- `burst` is the bucket capacity — how many queries an idle client may spend at once before being throttled to `rate`. Optional; defaults to `rate × 2` if omitted or set to 0.
+- `ipv6Prefix` defaults to `/64` because residential IPv6 typically allocates a `/64` per subscriber; aggregating by `/64` keeps an attacker from cheaply rotating source addresses within their own subnet.
+
+With the limiter enabled, a query for the [health check name](#healthcheck) is answered above it for a probe alone: a query to a DNS listener from a loopback address, which is this host's, or from an address in `allowlist`. It takes no token and is never dropped, unless Blocky refuses it (see [Queries that Blocky refuses](#queries-that-blocky-refuses)). A full bucket store, which a flood from source addresses that are not real can cause, must not make a Blocky that serves fail its own liveness probe and be restarted. Every other query for the name, and so every one over HTTP (DoH and `/api/query`), is a query like any other: the limiter treats it like any query of its address, and it waits for the [client name lookup](#client-name-lookup) where one is configured. With the limiter, a probe therefore asks a DNS listener, and one on another host belongs in `allowlist`. Without the limiter the name is answered first for every address, on every listener.
+
+**Example — `rate: 100, burst: 200`:**
+
+| Time | Bucket | Client sends | Result |
+|------|--------|--------------|--------|
+| 0.00 s | 200 (full) | 200 queries instantly | all 200 allowed, bucket drained |
+| 0.00 s | 0 | 1 more query | **dropped** |
+| 0.50 s | 50 (refilled at 100/s) | 50 queries | all 50 allowed |
+| 0.50 s | 0 | 1 more query | **dropped** |
+| 2.50 s | 200 (capped) | 200 queries instantly | all 200 allowed (burst recovered after 2 s idle) |
+
+Pick `burst == rate` for a strict steady-state limiter with no spike tolerance. Pick `burst` 2–10× `rate` to let typical browser page loads through (a single page can trigger 30–80 DNS lookups in well under a second) while still capping long-running abusers at `rate` qps.
+
+### Sample fail2ban filter
+
+`/etc/fail2ban/filter.d/blocky-ratelimit.conf`:
+
+```ini
+[Definition]
+failregex = ^.*rate-limiting: dropped query.*client_ip=<HOST>.*$
+ignoreregex =
+```
+
+This filter assumes `logFormat: text` (the default); with `logFormat: json` the field becomes `"client_ip":"<HOST>"` and the regex must be adjusted accordingly.
+
+### Metrics
+
+- `blocky_rate_limit_drops_total{protocol="TCP|UDP"}` — counter, incremented on every drop (label cardinality is bounded).
+- `blocky_rate_limit_cap_exhausted_total` — counter, incremented when a new client is dropped because the in-memory bucket store has reached its hard cap. A non-zero value means the store is under sustained pressure from many distinct clients.
+- `blocky_rate_limit_active_buckets` — gauge, current number of in-memory token buckets.
+
+Per-client IP is intentionally not a Prometheus label; it lives in the log line. Per-IP analysis is better served by log aggregation (Loki, ELK) than by Prometheus.
 
 ## FQDN only
 
@@ -317,13 +620,14 @@ Please be aware that by enabling this your resolution will break unless every qu
 
 You can define your own domain name mappings for local DNS resolution. This is useful for creating user-friendly names for network devices, defining domain names for local services, or creating your own DNS zone.
 
-Custom DNS supports multiple record types (A, AAAA, CNAME, TXT, SRV) and provides automatic reverse DNS lookups for defined IP addresses.
+Custom DNS supports multiple record types (A, AAAA, CNAME, TXT, SRV, HTTPS, SVCB) and provides automatic reverse DNS lookups for defined IP addresses.
 
 | Parameter           | Type                                                   | Mandatory | Default value | Description                                                                                |
 | ------------------- | ------------------------------------------------------ | --------- | ------------- | ------------------------------------------------------------------------------------------ |
 | customTTL           | duration used for simple mappings (no unit is minutes) | no        | 1h            | Time-to-live for DNS records defined in the mapping section                                |
 | rewrite             | string: string (domain: domain)                        | no        |               | Domain rewriting rules applied before DNS resolution                                       |
 | mapping             | string: string (hostname: address list)                | no        |               | Simple domain to IP mappings                                                               |
+| clientMapping       | client: mapping (client identifier: hostname: address list) | no   |               | Simple domain to IP mappings for particular clients, see [Per-client mapping](#per-client-mapping) |
 | zone                | string containing a DNS Zone                           | no        |               | DNS zone file content for more complex configurations                                      |
 | filterUnmappedTypes | boolean                                                | no        | true          | Whether to filter query types that aren't defined for a domain or forward them to upstream |
 
@@ -348,6 +652,85 @@ This configuration will resolve:
 ### Subdomain Resolution
 
 Custom DNS automatically resolves subdomains of defined domains. For example, with the above configuration, queries for `my.printer.lan` or `any.subdomain.of.printer.lan` will also resolve to `192.168.178.3`.
+
+### Per-client mapping
+
+With `clientMapping`, a name can resolve differently depending on which client asks (split-horizon DNS). Each entry
+is keyed by the clients it applies to and holds a mapping in the same format as `mapping`:
+
+!!! example
+
+    ```yaml
+    customDNS:
+      mapping:
+        printer.lan: 192.168.178.3
+      clientMapping:
+        # clients on the LAN get the internal address
+        192.168.68.0/22:
+          www.domain.io: 192.168.1.75
+        # clients on the overlay network get another one
+        192.168.128.0/22:
+          www.domain.io: 100.64.0.5
+        # this one device on the LAN gets the public answer, from upstream
+        192.168.68.10: {}
+    ```
+
+    Every client resolves `printer.lan` to `192.168.178.3`. `www.domain.io` resolves to `192.168.1.75` for LAN clients,
+    to `100.64.0.5` for overlay clients, and through the upstream resolvers for everyone else, `192.168.68.10` included.
+
+A client is identified like in [blocking client groups](#client-groups): by client name (see
+[Client name lookup](#client-name-lookup)), with `*`, `?` and `[...]` wildcards allowed, by IP address or by subnet in
+CIDR notation. Several identifiers can share one entry, separated by commas (`laptop,phone*,192.168.178.20`).
+A fully qualified domain name is compared to the client names only; unlike in client groups, it is not resolved to
+addresses. Each client may appear in only one entry.
+
+**Exactly one entry applies to a client**, the most specific one that matches it:
+
+1. a client name (a name without wildcards before one with wildcards, see 3.)
+2. the client's IP address
+3. a client name with wildcards
+4. the subnet with the longest prefix
+
+Entries that are not chosen do not apply at all, so an entry for one address can carve a device out of its subnet's
+entry, even with an empty mapping as above.
+
+The usual [subdomain resolution](#subdomain-resolution) tries the queried name first and then each parent. For a
+client with an entry, every one of those names is looked up in the client's entry first and then in `mapping` and
+`zone`; the most specific name found anywhere answers. So the most specific name wins, and on the same name the
+client's entry wins:
+
+!!! example
+
+    ```yaml
+    customDNS:
+      mapping:
+        ha.home.lan: 192.168.178.10
+        corp.lan: 192.168.178.30
+        printer.lan: 192.168.178.3
+      clientMapping:
+        192.168.68.0/22:
+          home.lan: 192.168.68.22
+          vpn.corp.lan: 192.168.68.30
+          printer.lan: 192.168.68.3
+    ```
+
+    For a client in `192.168.68.0/22`: `ha.home.lan` resolves to `192.168.178.10` (the more specific global name),
+    `nas.home.lan` to `192.168.68.22`, `vpn.corp.lan` to `192.168.68.30`, `mail.corp.lan` to `192.168.178.30`
+    and `printer.lan` to `192.168.68.3`.
+
+A name in the client's entry replaces the records of the same name in `mapping` and `zone` entirely, whatever their
+types. With `filterUnmappedTypes: true`, a query for a type the client's entry does not define for that name (an
+`AAAA` query for a name mapped to an IPv4 address only, say) gets an empty answer, even if `mapping` defines that
+type for the same name; with `false`, it is forwarded upstream.
+
+`customTTL`, `rewrite` and [CNAME resolution](#cname-resolution) apply to client entries as they do to `mapping`;
+a CNAME's target is resolved as the same client sees it. The `zone` applies to every client.
+[Reverse lookups](#reverse-dns) answer with the names the asking client resolves locally: the addresses of its entry,
+and those of `mapping` and `zone` except for names its entry also holds. Resolving client names from custom DNS
+([Client name lookup](#client-name-lookup)) uses `mapping` and `zone` only.
+
+Answers from custom DNS, per-client ones included, never pass through the [cache](#caching), so one client's answer is
+never served to another.
 
 ### Domain Rewriting
 
@@ -392,12 +775,56 @@ The zone file supports standard DNS zone file syntax including:
 
 For records defined using the `zone` parameter, the `customTTL` parameter is unused. Instead, the TTL is defined in the zone directly.
 
+custom DNS answers queries for `A`, `AAAA`, `CNAME`, `TXT`, `SRV`, `HTTPS` and `SVCB` records. Other
+record types that are valid in a zone file (for example `SOA`, `NS`, `MX`, `CAA` or the DNSSEC
+records of a signed zone) may be present in the zone, but they are not answered by custom DNS: a
+query for such a type gets the same response as a query for a type that is not defined for the name
+(an empty answer, or the query is forwarded upstream when `filterUnmappedTypes` is `false`).
+
+`HTTPS` and `SVCB` records ([RFC 9460](https://www.rfc-editor.org/rfc/rfc9460)) are returned as written
+in the zone, with all their SvcParams. Browsers send an `HTTPS` query next to `A`/`AAAA` for every
+name, so this lets local services announce HTTP/3 support, an alternate port or address hints:
+
+!!! example
+
+    ```yaml
+    customDNS:
+      zone: |
+        $ORIGIN example.com.
+        app 3600 A     192.168.1.10
+        app 3600 HTTPS 1 . alpn="h3,h2" ipv4hint=192.168.1.10
+    ```
+
+When `AAAA` queries are [filtered](#filtering), the `ipv6hint` SvcParam is removed from these answers
+too.
+
 ### CNAME Resolution
 
 When a CNAME record is defined and a query matches that record, blocky will:
 1. Return the CNAME record in the answer
 2. Additionally resolve the target of the CNAME and include those records in the answer
 3. Protect against CNAME loops (where CNAMEs point to each other in a loop)
+
+The target resolution in step 2 goes through the regular resolver chain. If
+[rebinding protection](#dns-rebinding-protection) is enabled and the target resolves to a
+private IP via the general upstreams, add the target name to its allowlist.
+
+The query for the target is the client's query with the name of the target: its flags (RD, CD, AD), the DO bit and
+its EDNS options, such as an [ECS option](#edns-client-subnet-options), go to the upstream as they do for a name
+without a CNAME.
+
+The query for the CNAME is answered with what the resolution of the target ends with, as a client gets it that
+follows the CNAME itself ([RFC 6604 §3](https://www.rfc-editor.org/rfc/rfc6604#section-3)):
+
+- An answer for the target comes with the CNAME record in front of its records, with its authority and additional
+  sections and with the EDNS options of the reply, as for a name without a CNAME. The AD flag is not set: the CNAME
+  record is not signed.
+- If the target does not exist, the answer is NXDOMAIN, with the CNAME record and the authority section of the
+  reply for the target ([RFC 2308 §2.1](https://www.rfc-editor.org/rfc/rfc2308#section-2.1)).
+- If the resolution of the target fails, with SERVFAIL, REFUSED or another RCODE that is no answer, the query is
+  answered with that RCODE and the extended DNS errors of the reply, without the CNAME record. A target that Blocky
+  blocks with `blockType: refused` ends the query in that block, with its reason. With a `rewrite` and
+  `fallbackUpstream`, the original query is sent to the upstream resolver instead.
 
 ### Reverse DNS
 
@@ -409,6 +836,30 @@ With `filterUnmappedTypes = true` (default), blocky will filter all queries with
 
 With `filterUnmappedTypes = false`, unmapped type queries will be forwarded to the upstream DNS server. For example, an AAAA query for `printer.lan` (when only an A record is defined) will be sent to the upstream resolver.
 
+### Dynamic records and the REST API
+
+The optional `dynamicFile` parameter points to a YAML file whose records can be read and changed
+at runtime through `GET/POST /api/dns/records` and `PUT/DELETE /api/dns/records/{domain}`
+(see the [REST API](https://0xerr0r.github.io/blocky/latest/api/) or the OpenAPI document served at
+`/docs/openapi.yaml`). Changes are visible to the next DNS query, including reverse lookups, and
+are written back to the file so they survive restarts. Setting only `dynamicFile` enables custom DNS.
+
+```yaml
+customDNS:
+  customTTL: 1h
+  dynamicFile: /etc/blocky/records.yaml
+```
+
+The file uses this format; files written by earlier versions of this feature still load:
+
+```yaml
+records:
+  myserver.local:
+    - type: A
+      value: 192.168.1.100
+      ttl: 3600
+```
+
 ## Conditional DNS resolution
 
 You can define, which DNS resolver(s) should be used for queries for the particular domain (with all subdomains). This
@@ -418,6 +869,7 @@ hostname belongs to which IP address, all DNS queries for the local network shou
 The optional parameter `rewrite` behaves the same as with custom DNS.
 
 The optional parameter `fallbackUpstream`, if false (default), return empty result if after rewrite, the mapped resolver returned an empty answer. If true, the original query will be sent to the upstream resolver.
+It only has an effect together with `rewrite`; without any rewrite rules it is ignored.
 
 **Usage:** One usecase when having split DNS for internal and external (internet facing) users, but not all subdomains are listed in the internal domain
 
@@ -434,6 +886,8 @@ The optional parameter `fallbackUpstream`, if false (default), return empty resu
         lan.net: 192.170.1.2,192.170.1.3
         # for reverse DNS lookups of local devices
         178.168.192.in-addr.arpa: 192.168.178.1
+        # for all queries under a TLD (e.g. *.xyz)
+        xyz: 1.1.1.1
         # for all unqualified hostnames
         .: 168.168.0.1
     ```
@@ -441,6 +895,11 @@ The optional parameter `fallbackUpstream`, if false (default), return empty resu
 !!! tip
 
     You can use `.` as wildcard for all non full qualified domains (domains without dot)
+
+A mapping key matches the domain itself and all of its subdomains. Since a bare TLD is just a
+parent domain, you can use it to forward an entire TLD to a specific resolver. For example,
+`xyz: 1.1.1.1` sends every query ending in `.xyz` (such as `foo.xyz` and `a.b.xyz`) to `1.1.1.1`,
+just like dnsmasq's `server=/xyz/1.1.1.1`.
 
 In this example, a DNS query "client.fritz.box" will be redirected to the router's DNS server at 192.168.178.1 and client.lan.net to 192.170.1.2 and 192.170.1.3.
 The query "client.example.com" will be rewritten to "client.fritz.box" and also redirected to the resolver at 192.168.178.1.
@@ -472,8 +931,23 @@ DoH URL: `https://blocky.example.com/dns-query/alice` -> request's client name i
 
 ### Resolving client name from IP address
 
-Blocky uses rDNS to retrieve client's name. To use this feature, you can configure a DNS server for client lookup (
-typically your router). You can also define client names manually per IP address.
+Blocky resolves a client's name from its IP address using the first of the following sources that yields a match:
+
+1. **Custom client name mapping** – names defined manually via `clientLookup.clients` (see below).
+2. **Local in-memory sources** – reverse (IP → name) entries already known to Blocky from your
+   [custom DNS](#custom-dns) records and [hosts files](#hosts-file). This works automatically, requires no
+   `clientLookup.upstream`, and performs no network lookup. For example, a hosts file entry `192.168.1.11 unifi`
+   makes the client name of `192.168.1.11` resolve to `unifi`.
+3. **rDNS upstream** – a reverse DNS lookup against the DNS server configured in `clientLookup.upstream`
+   (typically your router).
+
+If none of these returns a name, the IP address is used as the client name.
+
+!!! note
+
+    Because client names are also used for [blocking groups](#blocking-and-allowlisting) and
+    [client-specific upstream groups](#upstreams-configuration), enabling local sources (custom DNS / hosts files) can change which
+    group a client matches if a group is keyed on a name now resolved from those sources.
 
 #### Single name order
 
@@ -508,6 +982,8 @@ Blocking uses the [DNS sinkhole](https://en.wikipedia.org/wiki/DNS_sinkhole) app
 the request, IP address from the response, and any CNAME records will be checked to determine whether to block the query or not.
 
 To avoid over-blocking, you can use allowlists.
+
+You can also activate list groups only during configured time windows by using schedules.
 
 ### Definition allow/denylists
 
@@ -554,8 +1030,10 @@ The supported list formats are:
 
 !!! warning
 
-    If the same group has **both** allow/denylists, allowlists take precedence. Meaning if a domain is both blocked and allowed, it will be allowed.
-    If a group has **only allowlist** entries, only domains from this list are allowed, and all others be blocked.
+    Allowlists take precedence over denylists: if a domain is both blocked and allowed, it will be allowed.
+    This holds across **all** groups assigned to a client, so an allowlist in one group also excepts a domain that another of the client's groups denies. That is how you add client-specific exceptions to a shared denylist without duplicating it.
+
+    If **every** group assigned to a client has only allowlist entries, that client switches to exclusive allow mode: only the domains on those allowlists are resolved, everything else is blocked. Giving the client at least one group with denylist entries keeps the normal behavior, where allowlists are exceptions.
 
 !!! warning
     You must also define a client group mapping, otherwise the allow/denylist definitions will have no effect.
@@ -564,6 +1042,8 @@ The supported list formats are:
 
 You can use wildcards to block a domain and all its subdomains.
 Example: `*.example.com` will block `example.com` and `any.subdomains.example.com`.
+Wildcards are case-insensitive. A wildcard may also be a top-level domain: `*.com` blocks `com` and every domain below it.
+If several wildcards match a domain, the broadest one is reported as the block reason.
 
 #### Regex support
 
@@ -576,6 +1056,24 @@ Examples:
 
 !!! warning
     Regexes use more a lot more memory and are much slower than wildcards, you should use them as a last resort.
+
+#### Storage of entries
+
+Exact domains and wildcards are stored as 64-bit hashes, not as text. This keeps even multi-million entry lists small
+(roughly 10 bytes per entry) and makes lookups fast. Regex entries are kept as written.
+
+As a consequence:
+
+- The text of a matched rule is not stored. It is derived from the query: for an exact entry it is the lowercased
+  domain, for a wildcard it is `*.` followed by the matching suffix of the domain. This is what you see as the block
+  reason, in the query log and in the API.
+- A different domain can, with a very small probability, hash to the same value as a listed entry and be treated as
+  listed. The probability is about N / 2^64 per lookup for N entries (about 5 in 10^14 for one million entries), and
+  a few times higher for wildcards, because every parent of the queried domain is checked. On a denylist this
+  wrongly blocks a domain, on an allowlist it wrongly allows one. At this probability neither is a practical concern.
+- The hashes are seeded with a random value chosen each time a list is loaded, which makes crafting a domain that
+  collides with a specific entry, for example one on your allowlist, impractical. The hash is not a vetted keyed hash,
+  so this is a practical barrier, not a cryptographic guarantee. The seed is never written to disk.
 
 ### Client groups
 
@@ -615,15 +1113,74 @@ If client's IP address matches with the result, the defined group will be used.
 
     You can use `*` as wildcard for the sequence of any character or `[0-9]` as number range
 
+### Schedule-based blocking
+
+You can define named schedules and assign them to list groups. A list group is active only when at least one assigned schedule is active.
+
+Rules:
+
+1. If a list group has no schedule mapping, it is always active.
+2. If a list group has multiple schedules, they are combined with OR logic (any active schedule enables the list).
+3. Schedules use local server time. During daylight-saving transitions, only the specific skipped minutes are unobservable (a window overlapping the gap fires for its non-skipped portion); windows in the repeated hour fire twice.
+4. Scheduling an allowlist-only group (a group that has allowlist entries but no denylist entries) time-gates that group's allowlist enforcement: outside the schedule, that allowlist is not consulted. Other active groups for the client (denylists or other allowlist-only groups) are still evaluated normally.
+5. Whether a client is in exclusive allow mode (see [Definition allow/denylists](#definition-allowdenylists)) follows from its configured groups, not from which of them are currently active. A schedule that deactivates the client's denylist group therefore never turns the client's remaining allowlists into a whitelist.
+
+Each schedule supports:
+
+- `weekdays`: required, list of `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun`
+- `start` and `end`: optional `HH:MM` times
+
+Time behavior:
+
+1. Omit both `start` and `end` for full-day schedule on selected weekdays.
+2. Set both `start` and `end` for a bounded window (`start <= now < end`).
+3. If `start > end`, the schedule is overnight (for example `22:00` to `06:00`).
+4. Do not set only one of `start` or `end`.
+
+!!! example
+
+    ```yaml
+    blocking:
+      denylists:
+        ads:
+          - https://example.org/ads.txt
+        social:
+          - https://example.org/social.txt
+
+      schedules:
+        workhours:
+          weekdays: [mon, tue, wed, thu, fri]
+          start: "08:00"
+          end: "18:00"
+        nights:
+          weekdays: [sun, mon, tue, wed, thu]
+          start: "22:00"
+          end: "06:00"
+        weekend-all-day:
+          weekdays: [sat, sun]
+
+      listSchedules:
+        social: [workhours, nights]
+
+      clientGroupsBlock:
+        default:
+          - ads
+          - social
+    ```
+
+    In this example, `ads` is always active (no schedule mapping), while `social` is active during work hours or night window.
+
 ### Block type
 
-You can configure, which response should be sent to the client, if a requested query is blocked (only for A and AAAA
-queries, NXDOMAIN for other types):
+You can configure, which response should be sent to the client, if a requested query is blocked. The `zeroIP` and
+custom IP modes answer only A and AAAA queries and return NXDOMAIN for other types, while `nxDomain` and `refused`
+apply to every query type:
 
 | blockType  | Example                                                 | Description                                                                                                                                                                            |
 | ---------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | zeroIP     | zeroIP                                                  | This is the default block type. Server returns 0.0.0.0 (or :: for IPv6) as result for A and AAAA queries                                                                               |
 | nxDomain   | nxDomain                                                | return NXDOMAIN as return code                                                                                                                                                         |
+| refused    | refused                                                 | return REFUSED as return code for every query type, with no answer or authority records. **Caveat:** stub resolvers and forwarders commonly treat REFUSED as a server failure and fall back to another configured DNS server, which bypasses blocking. |
 | custom IPs | 192.100.100.15, 2001:0db8:85a3:08d3:1319:8a2e:0370:7344 | comma separated list of destination IP addresses. Should contain ipv4 and ipv6 to cover all query types. Useful with running web server on this address to display the "blocked" page. |
 
 !!! example
@@ -636,8 +1193,9 @@ queries, NXDOMAIN for other types):
 ### Block TTL
 
 TTL for answers to blocked domains can be set to customize the time (in **duration format**) clients ask for those
-domains again. Default Block TTL is **6 hours**. This setting applies to all blocking modes and will affect how much
-time it could take for a client to be able to see the real IP address for a domain after receiving the blocked response.
+domains again. Default Block TTL is **6 hours**. It applies to every blocking mode that returns records (`zeroIP`,
+`nxDomain` and custom IPs) and will affect how much time it could take for a client to be able to see the real IP
+address for a domain after receiving the blocked response.
 
 **For `zeroIP` and custom IP modes:** The TTL is applied to the returned A/AAAA records in the answer section.
 
@@ -645,6 +1203,9 @@ time it could take for a client to be able to see the real IP address for a doma
 Blocky includes an SOA record in NXDOMAIN responses to enable proper negative caching by stub resolvers.
 The blockTTL value is used for both the SOA's TTL and its MINIMUM field, ensuring clients cache the
 NXDOMAIN response for the configured duration.
+
+**For `refused` mode:** The response carries no answer or authority records, so blockTTL has no effect. An OPT
+record may still be present in the additional section for EDNS0 queries.
 
 !!! example
 
@@ -673,14 +1234,14 @@ With following parameters you can tune the caching behavior:
 
 | Parameter                     | Type            | Mandatory | Default value | Description                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ----------------------------- | --------------- | --------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| caching.minTime               | duration format | no        | 0 (use TTL)   | How long a response must be cached (min value). If <=0, use response's TTL, if >0 use this value, if TTL is smaller                                                                                                                                                                                                                                                                                            |
+| caching.minTime               | duration format | no        | 0 (use TTL)   | How long a response must be cached (min value). If <=0, use response's TTL, if >0 use this value, if TTL is smaller. Not used for a response whose answer or authority section has DNSSEC signatures (RRSIG records, which [DNSSEC validation](#dnssec-validation) requests with every query): such a response is cached for no longer than the smallest TTL of the records of these two sections, each signature counted with no more than the TTL that its zone signed and the time until it expires                                                                                                                                                                                                                                                                                            |
 | caching.maxTime               | duration format | no        | 0 (use TTL)   | How long a response must be cached (max value). If <0, do not cache responses. If 0, use TTL. If > 0, use this value, if TTL is greater                                                                                                                                                                                                                                                                        |
 | caching.maxItemsCount         | int             | no        | 0 (unlimited) | Max number of cache entries (responses) to be kept in cache (soft limit). Default (0): unlimited. Useful on systems with limited amount of RAM.                                                                                                                                                                                                                                                                |
-| caching.prefetching           | bool            | no        | false         | if true, blocky will preload DNS results for often used queries (default: names queried more than 5 times in a 2 hour time window). Results in cache will be loaded again on their expire (TTL). This improves the response time for often used queries, but significantly increases external traffic. It is recommended to increase "minTime" to reduce the number of prefetch queries to external resolvers. |
+| caching.prefetching           | bool            | no        | false         | if true, blocky will preload DNS results for often used queries (default: names queried more than 5 times in a 2 hour time window). Results in cache will be loaded again on their expire (TTL). This improves the response time for often used queries, but significantly increases external traffic. It is recommended to increase "minTime" to reduce the number of prefetch queries to external resolvers. With more than the `default` [upstream group](#upstream-groups) nothing is preloaded: a preload has no client, and the cache does not keep which group gave an answer. Blocky warns of it at start; `blocky_prefetches_total` and `blocky_prefetch_hits_total` stay at 0, and the names are still counted (`blocky_prefetch_domain_name_cache_entries`). |
 | caching.prefetchExpires       | duration format | no        | 2h            | Prefetch track time window                                                                                                                                                                                                                                                                                                                                                                                     |
 | caching.prefetchThreshold     | int             | no        | 5             | Name queries threshold for prefetch                                                                                                                                                                                                                                                                                                                                                                            |
 | caching.prefetchMaxItemsCount | int             | no        | 0 (unlimited) | Max number of domains to be kept in cache for prefetching (soft limit). Default (0): unlimited. Useful on systems with limited amount of RAM.                                                                                                                                                                                                                                                                  |
-| caching.cacheTimeNegative     | duration format | no        | 30m           | Time how long negative results (NXDOMAIN response or empty result) are cached. A value of -1 will disable caching for negative results.                                                                                                                                                                                                                                                                        |
+| caching.cacheTimeNegative     | duration format | no        | 30m           | Time how long negative results (NXDOMAIN response or empty result) are cached. A value of -1 will disable caching for negative results. The limit that `caching.minTime` describes for a response with DNSSEC signatures applies to a negative result too                                                                                                                                                                                                                                                                        |
 | caching.exclude               | Regex list      | no        |               | Exclusions rules as regex expressions of domains that won't be cached at all. Such as: /lan$/ or /^.*\.host\.com$/                                                                                                                                                                                                                                                                                                 |
 
 !!! example
@@ -703,16 +1264,31 @@ Synchronization is disabled if no address is configured.
 
 | Parameter                | Type            | Mandatory | Default value | Description                                                         |
 | ------------------------ | --------------- | --------- | ------------- | ------------------------------------------------------------------- |
-| redis.address            | string          | no        |               | Server address and port or master name if sentinel is used          |
+| redis.address            | string          | no        |               | Server address and port, a unix socket path (starting with `/`), or master name if sentinel is used |
 | redis.username           | string          | no        |               | Username if necessary                                               |
-| redis.password           | string          | no        |               | Password if necessary                                               |
+| redis.password           | string          | no        |               | Password if necessary (supports `file:` — see tip below)            |
 | redis.database           | int             | no        | 0             | Database                                                            |
 | redis.required           | bool            | no        | false         | Connection is required for blocky to start                          |
 | redis.connectionAttempts | int             | no        | 3             | Max connection attempts                                             |
 | redis.connectionCooldown | duration format | no        | 1s            | Time between the connection attempts                                |
 | redis.sentinelUsername   | string          | no        |               | Sentinel username if necessary                                      |
-| redis.sentinelPassword   | string          | no        |               | Sentinel password if necessary                                      |
+| redis.sentinelPassword   | string          | no        |               | Sentinel password if necessary (supports `file:` — see tip below)   |
 | redis.sentinelAddresses  | string[]        | no        |               | Sentinel host list (Sentinel is activated if addresses are defined) |
+
+!!! tip "Loading secrets from files"
+
+    Any sensitive value — `redis.password`, `redis.sentinelPassword`, and
+    `queryLog.target` — can be loaded from a file instead of being written
+    inline. Set the value to `file:` followed by an absolute path:
+
+    ```yaml
+    redis:
+      password: file:/run/secrets/redis_password
+    ```
+
+    The file's contents become the value (a single trailing newline is
+    stripped). This suits Docker/Kubernetes secrets and lets you restrict
+    access to each secret with file permissions.
 
 !!! example
 
@@ -738,10 +1314,11 @@ Synchronization is disabled if no address is configured.
 Blocky can expose various metrics for prometheus. To use the prometheus feature, the HTTP listener must be enabled (
 see [Basic Configuration](#basic-configuration)).
 
-| Parameter         | Mandatory | Default value | Description                         |
-| ----------------- | --------- | ------------- | ----------------------------------- |
-| prometheus.enable | no        | false         | If true, enables prometheus metrics |
-| prometheus.path   | no        | /metrics      | URL path to the metrics endpoint    |
+| Parameter                    | Mandatory | Default value | Description                         |
+| ---------------------------- | --------- | ------------- | ----------------------------------- |
+| prometheus.enable            | no        | false         | If true, enables prometheus metrics |
+| prometheus.path              | no        | /metrics      | URL path to the metrics endpoint    |
+| prometheus.enableClientLabel | no        | true          | If true, the client name (or IP) is used as the `client` label on `blocky_query_total` and `blocky_client_response_total`. Set to `false` to collapse the label to a single `unknown` value (see [Prometheus](prometheus_grafana.md#prometheus-export)). |
 
 !!! example
 
@@ -749,7 +1326,85 @@ see [Basic Configuration](#basic-configuration)).
     prometheus:
       enable: true
       path: /metrics
+      enableClientLabel: true
     ```
+
+## REST API authentication
+
+The optional `api.apiKey` protects every `/api` endpoint. When it is set, a request must carry the
+key in the `X-API-Key` header or as an `Authorization: Bearer <key>` token. When it is empty
+(default), the API is accessible without authentication.
+
+| Parameter   | Mandatory | Default value | Description                                              |
+| ----------- | --------- | ------------- | -------------------------------------------------------- |
+| api.apiKey  | no        | empty         | Key required for every `/api` request; empty disables auth |
+
+!!! example
+
+    ```yaml
+    api:
+      apiKey: "your-secret-api-key-here"
+    ```
+
+## Statistics
+
+Blocky can collect in-memory statistics over a rolling 24h window and serve them as JSON at
+`GET /api/stats`, independent of Prometheus. To
+use this feature, the HTTP listener must be enabled (see [Basic Configuration](#basic-configuration)).
+
+The endpoint returns curated totals (`summary`), raw per-type breakdowns (response type, query type
+and response code), a per-hour time series, top-20 domains / blocked-domains / clients, and current
+list and cache gauges. Disabled by default; when disabled,
+`GET /api/stats` returns HTTP 503.
+
+| Parameter         | Mandatory | Default value | Description                                                       |
+| ----------------- | --------- | ------------- | ----------------------------------------------------------------- |
+| statistics.enable | no        | false         | If true, enables in-memory statistics and the /api/stats endpoint |
+
+!!! example
+
+    ```yaml
+    statistics:
+      enable: true
+    ```
+
+!!! note
+
+    Clients are identified by their resolved name (see [client name lookup](#client-name-lookup)) and fall
+    back to their IP when no name is available. Queries dropped by the
+    [rate limiter](#rate-limiting-per-client-ip) are always attributed to the client IP: the limiter
+    runs before the client name lookup, so that its bucket key stays the connection's source IP.
+
+## HTTP/3 (DoH3) {#http3}
+
+Serve DNS-over-HTTPS over HTTP/3 (RFC 9114). When enabled, Blocky
+listens on UDP at the same addresses as `ports.https` and answers the
+same endpoints as the HTTPS listener (DoH `/dns-query`, REST API,
+Prometheus metrics, web UI).
+
+| Parameter    | Type    | Mandatory | Default value | Description                                                   |
+| ------------ | ------- | --------- | ------------- | ------------------------------------------------------------- |
+| http3.enable | boolean | no        | false         | Enable the HTTP/3 listener. Requires `ports.https` to be set. |
+
+**Notes:**
+
+- The HTTP/3 listener uses TLS 1.3 (mandated by RFC 9001). The
+  `minTlsServeVersion` config does not affect it.
+- If `http3.enable` is true but `ports.https` is empty, Blocky logs a
+  warning at startup and does not open any UDP listeners.
+- If `ports.proxyProtocol` includes `https`, HTTP/3 is disabled because
+  QUIC/UDP cannot carry a PROXY protocol header.
+- When HTTP/3 is enabled, HTTPS responses include an `Alt-Svc: h3=...`
+  header so capable clients can switch transports automatically.
+
+**Example:**
+
+```yaml
+ports:
+  https: 443
+http3:
+  enable: true
+```
 
 ## Query logging
 
@@ -767,10 +1422,74 @@ You can select one of following query log types:
 - `mysql`: log each query in the external MySQL/MariaDB database
 - `postgresql`: log each query in the external PostgreSQL database
 - `timescale`: log each query in the external Timescale database
+- `sqlite`: log each query in a local SQLite database file (no external DB needed)
 - `csv`: log into CSV file (one per day)
 - `csv-client`: log into CSV file (one per day and per client)
 - `console`: log into console output
+- `dnstap`: export client DNS query/response events via [dnstap](https://dnstap.info/) (Frame Streams over Unix socket or TCP)
 - `none`: do not log any queries
+
+#### Database query log
+
+The database targets (`mysql`, `postgresql`, `timescale` and `sqlite`) buffer entries in memory and write them in batches, so DNS answers never wait on the database.
+
+- If the database is slow or can't be opened (unreachable, wrong credentials, a schema that can't be migrated), blocky keeps the entries and retries in the background until they are written. This includes startup: such a database doesn't make blocky fall back to the console, though a malformed `target` still does.
+- On shutdown, blocky writes what is left within its 10-second shutdown timeout, and logs how many entries it had to drop.
+- A write that fails at commit is retried, although the database may have stored it: those entries are then stored again.
+- Client names are stored as valid UTF-8 without control characters, cut to 191 characters. On MySQL and MariaDB, give the database the `utf8mb4` character set, which the table inherits; names it can't store are refused, and finding refused rows takes extra writes.
+- On MySQL and MariaDB the driver sets no time limit on a commit. Add `readTimeout` to the `target` (e.g. `readTimeout=1m`) to have a connection that stops answering dropped and retried; no statement can then run longer than that, the retention cleanup included.
+- Blocky holds about 32 MiB of entries in memory at most. Entries beyond that, and rows the database refuses, are dropped and counted in `blocky_query_log_entries_dropped_total` (see [Prometheus](prometheus_grafana.md)).
+
+#### SQLite query log
+
+The `sqlite` target stores the query log in a single local file (set via `queryLog.target`, e.g. `/var/lib/blocky/querylog.db`) — no external database is required. Blocky creates the file and its parent directory automatically.
+
+!!! note
+    The `sqlite` target is not available on every platform. It relies on a pure-Go SQLite driver that ships no code for some GOOS/GOARCH combinations, so it is **not** compiled in on:
+
+    - all MIPS architectures (`mips`, `mipsle`, `mips64`, `mips64le`) and `loong64`
+    - NetBSD other than `netbsd/amd64`, and OpenBSD other than `openbsd/amd64` and `openbsd/arm64`
+    - Solaris and illumos
+
+    Among the official release builds this affects **`linux/mips`, `linux/mipsle`, `linux/mips64`, `linux/mips64le`, `netbsd/arm`, `netbsd/arm64` and `openbsd/arm`**. On those builds, selecting `sqlite` fails at startup with a clear error message — use the `csv`, `mysql`, `postgresql` or `timescale` query log target instead. All other targets (including `linux/amd64`, `linux/arm`, `linux/arm64`, `windows/amd64` and `darwin`) support `sqlite`.
+
+Set `queryLog.target` to a **plain filesystem path**. Do **not** prefix it with `file:` — for query-log targets that prefix means "read the target value from this file" (see the [Redis tip](#redis)), so `file:/var/lib/blocky/querylog.db` would be treated as a file to read the path *from*, not as the database itself.
+
+Blocky opens the database in **WAL (Write-Ahead Logging) mode** automatically; you do not need to configure this. As a result the database is written as three files next to each other: `querylog.db`, `querylog.db-wal` and `querylog.db-shm`. When running in Docker, mount the **directory** (not just the `.db` file) as a volume so all three files persist, and include all three in any backup.
+
+WAL requires a normal local filesystem. It is **not** supported on network filesystems (NFS, SMB/CIFS); placing the database on a network share can cause lock errors or corruption, so use local/block storage.
+
+Retention (`logRetentionDays`) works the same as for the other database targets: entries older than the limit are deleted. Note that SQLite does not hand freed space back to the operating system on its own, so the `.db` file does not shrink after a deletion — the space is reused for new entries. Run `VACUUM` manually if you need to reclaim disk space.
+
+##### Reading the SQLite query log from external tools
+
+You can read the database with the `sqlite3` CLI, DB Browser for SQLite, a Grafana SQLite data source, or your own script:
+
+- Reading **while Blocky is running** is safe — WAL lets a reader run concurrently with Blocky's writes without blocking. Open the database **read-only** (ideally with a `busy_timeout`) so your tool never interferes with Blocky.
+- Open the **live database file in place**, with the `-wal`/`-shm` sidecar files present. The newest entries may still be in the `-wal` file before they are checkpointed into the main `.db`, so a WAL-aware open is required to see them.
+- **Do not copy only `querylog.db`** for offline reading — you would miss un-checkpointed rows. Instead copy all three files together, run `PRAGMA wal_checkpoint(TRUNCATE);` first, or use `sqlite3 querylog.db ".backup backup.db"` (or `VACUUM INTO`).
+- Use a tool with WAL support (a modern `sqlite3` CLI does).
+
+#### dnstap query log
+
+The `dnstap` target streams structured DNS events to an external collector (e.g. `dnstap-read`, SIEM pipelines). Each resolved client query is sent as a dnstap `CLIENT_RESPONSE` frame containing wire-format query and response messages.
+
+Blocky encodes client names as JSON in the frame's optional `extra` field, for example `{"clientNames":["laptop.example","workstation.example"]}`.
+If a name lookup fails, `clientNames` can contain the client's IP address instead. Blocky omits `extra` when the list is empty.
+
+Set `queryLog.target` to:
+
+- `unix:/var/run/dnstap.sock` — Unix domain socket
+- `tcp://127.0.0.1:6000` — TCP listener
+- `/var/run/dnstap.sock` — bare path, treated as Unix socket
+
+`queryLog.fields` and `queryLog.logRetentionDays` do not apply (streaming export, not stored rows/files). `queryLog.flushInterval` controls socket write batching.
+
+!!! note
+    dnstap exports full DNS messages and client identifiers. `log.privacy` does not obfuscate them, and excluding `clientName` from `queryLog.fields` does not suppress `clientNames`.
+
+!!! note
+    sustained non-zero values mean export loss.
 
 ### Query log fields
 
@@ -778,25 +1497,30 @@ You can choose which information from processed DNS request and response should 
 
 - `clientIP`: origin IP address from the request
 - `clientName`: resolved client name(s) from the origins request
-- `responseReason`: reason for the response (e.g. from which upstream resolver), response type and code
+- `responseReason`: reason for the response (e.g. from which upstream resolver), response type and code. For blocked
+  queries the reason also names the matched rule per group, e.g. `BLOCKED (ads: *.docler.com)`, so you can tell which
+  denylist entry caused the block. With `log.privacy` enabled, only the group names are logged, e.g. `BLOCKED (ads)`
 - `responseAnswer`: returned DNS answer
 - `question`: DNS question from the request
 - `duration`: request processing time in milliseconds
 
 !!! hint
-    If not defined, blocky will log all available information
+    If not defined, blocky will log all available information. The `fields` setting does not apply to the `dnstap` target.
 
 Configuration parameters:
 
 | Parameter                 | Type                                                                                 | Mandatory | Default value | Description                                                                                   |
 | ------------------------- | ------------------------------------------------------------------------------------ | --------- | ------------- | --------------------------------------------------------------------------------------------- |
-| queryLog.type             | enum (mysql, postgresql, timescale, csv, csv-client, console, none (see above))      | no        |               | Type of logging target. Console if empty                                                      |
-| queryLog.target           | string                                                                               | no        |               | directory for writing the logs (for csv) or database url (for mysql, postgresql or timescale) |
-| queryLog.logRetentionDays | int                                                                                  | no        | 0             | if > 0, deletes log files/database entries which are older than ... days                      |
-| queryLog.creationAttempts | int                                                                                  | no        | 3             | Max attempts to create specific query log writer                                              |
+| queryLog.type             | enum (mysql, postgresql, timescale, sqlite, csv, csv-client, console, dnstap, none (see above)) | no        |               | Type of logging target. Console if empty                                                      |
+| queryLog.target           | string                                                                               | no        |               | directory for writing the logs (for csv), database file path (for sqlite), database url (for mysql, postgresql or timescale), or dnstap socket address (`unix:…`, `tcp://…`, or bare `/path`); supports `file:` for database URLs — see [Redis tip](#redis) |
+| queryLog.logRetentionDays | int                                                                                  | no        | 0             | if > 0, deletes log files/database entries which are older than ... days; not used for dnstap   |
+| queryLog.creationAttempts | int                                                                                  | no        | 3             | Max attempts to create specific query log writer; an unreachable database is retried in the background instead (see [Database query log](#database-query-log)) |
 | queryLog.creationCooldown | duration format                                                                      | no        | 2s            | Time between the creation attempts                                                            |
-| queryLog.fields           | list enum (clientIP, clientName, responseReason, responseAnswer, question, duration) | no        | all           | which information should be logged                                                            |
-| queryLog.flushInterval    | duration format                                                                      | no        | 30s           | Interval to write data in bulk to the external database                                       |
+| queryLog.fields           | list enum (clientIP, clientName, responseReason, responseAnswer, question, duration) | no        | all           | which information should be logged; ignored for dnstap                                        |
+| queryLog.flushInterval    | duration format                                                                      | no        | 30s           | Interval to write buffered entries in bulk to the database (mysql/postgresql/timescale/sqlite; also as soon as 1,000 are buffered) or dnstap socket batching |
+| queryLog.ignore.sudn      | bool                                                                                 | no        | false         | if true, queries answered as Special Use Domain Names (SUDN) are not logged                   |
+| queryLog.ignore.domains   | list of string                                                                       | no        |               | domains excluded from the query log; each entry is matched against the query name as an exact domain, a `*.wildcard`, or a `/regex/` (exact domains and wildcards are stored as hashes, see [Storage of entries](#storage-of-entries)) |
+| queryLog.ignore.clients   | list of string                                                                       | no        |               | clients excluded from the query log; each entry is a client IP, a CIDR, or a client name, which can use `*` and `?` wildcards as in `clientGroupsBlock`. Their queries are still resolved, filtered and counted in the metrics |
 
 !!! hint
 
@@ -844,6 +1568,51 @@ Parsing is handled not by Blocky, but third-party libraries, therefore the full 
       logRetentionDays: 7
     ```
 
+!!! example
+    **dnstap export**
+
+    ```yaml
+    queryLog:
+      type: dnstap
+      target: unix:/var/run/dnstap.sock
+      flushInterval: 30s
+      ignore:
+        sudn: true
+    ```
+
+!!! example
+    **Ignore noisy domains**
+
+    ```yaml
+    queryLog:
+      type: postgresql
+      target: postgres://user:password@db:5432/blocky_query_log
+      ignore:
+        sudn: true
+        domains:
+          - "*._dns-sd._udp.home"
+          - "db._dns-sd._udp.home"
+          - "/\\.in-addr\\.arpa$/"
+          - "apple.com"
+    ```
+
+!!! example
+    **Ignore noisy clients**
+
+    A router or access point that checks its internet connection every few seconds can fill the log.
+    Its queries are still answered and filtered as usual; they just aren't written to the log.
+
+    ```yaml
+    queryLog:
+      type: mysql
+      target: 'username:password@tcp(localhost:3306)/blocky_query_log'
+      ignore:
+        clients:
+          - 192.168.178.1      # client IP
+          - 192.168.178.64/28  # CIDR
+          - "*-ap"             # client name, wildcards allowed
+    ```
+
 ## Hosts file
 
 You can enable resolving of entries, located in local hosts file.
@@ -873,6 +1642,16 @@ Configuration parameters:
 
 DNS responses can be extended with EDE codes according to [RFC8914](https://datatracker.ietf.org/doc/rfc8914/).
 
+For blocked queries the EDE extra text carries the same reason as the query log, including the matched group and rule
+(e.g. `BLOCKED CNAME (ads: *.docler.com)`), so a client that requests EDE information learns which denylist entry caused
+the block.
+
+The EDE code of Blocky is added beside the extended DNS errors that the reply of an upstream came with, which are
+[passed on](#edns-options) with `upstream` at the start of their text: "Senders MAY include more than one EDE option"
+([RFC 8914 §3](https://www.rfc-editor.org/rfc/rfc8914#section-3)). So the answer of a
+[conditional](#conditional-dns-resolution) upstream, or a [DNS64](#dns64) answer, can have both. A failure reply of an
+upstream has only the upstream's.
+
 Configuration parameters:
 
 | Parameter  | Type | Mandatory | Default value | Description                                         |
@@ -897,6 +1676,80 @@ EDNS Client Subnet (ECS) configuration parameters:
 | ecs.ipv4Mask    | int  | no        | 0             | Add ECS option for IPv4 requests if mask is greater than zero (max value 32)                  |
 | ecs.ipv6Mask    | int  | no        | 0             | Add ECS option for IPv6 requests if mask is greater than zero (max value 128)                 |
 
+If `ecs.useAsClient` or a mask is set and `ecs.forward` is not, the ECS option of a client's own query is not sent on
+to the upstream. It is removed, and a mask for the address family of the client sets the subnet of the client's
+address in its place. An option with a prefix length of 0 names no subnet and asks that none be added: it is sent on
+with every setting, with the address family of the upstream's address
+([RFC 7871 §7.1.2](https://www.rfc-editor.org/rfc/rfc7871#section-7.1.2)). An option that is sent on has a scope of 0,
+whatever scope the client gave it ([RFC 7871 §6](https://www.rfc-editor.org/rfc/rfc7871#section-6)).
+
+The address family of an option is the one that its FAMILY field names
+([RFC 7871 §6](https://www.rfc-editor.org/rfc/rfc7871#section-6)). An IPv4-mapped address in an option of the IPv6
+family is an IPv6 address: `ecs.ipv6Mask` sets its subnet, also when `ecs.useAsClient` took it for the client's.
+
+The option of a client is sent on with `ecs.forward`, and when no `ecs` option is set at all. A query that goes to the
+upstream with an ECS option, the client's own or the one that a mask sets, gets an answer that the upstream may give
+for that subnet only. The [cache](#caching) keeps an answer for the network that it is for, which the scope of its
+reply says ([RFC 7871 §7.3.1](https://www.rfc-editor.org/rfc/rfc7871#section-7.3.1)):
+
+- With a scope above 0 it is for the network of that many bits of the subnet. A scope that is longer than the prefix of
+  the subnet makes it an answer for the queries with that very subnet.
+- With a scope of 0 it is for every subnet of the address family, and without an ECS option in the reply for all
+  clients, also for those whose query goes without the option
+  ([RFC 7871 §7.3](https://www.rfc-editor.org/rfc/rfc7871#section-7.3)).
+- A reply that has no record in its answer section (NXDOMAIN, or no data of the type) is tied to no network, whatever
+  scope it has: it is for all clients too ([RFC 7871 §7.3.1](https://www.rfc-editor.org/rfc/rfc7871#section-7.3.1),
+  [§7.4](https://www.rfc-editor.org/rfc/rfc7871#section-7.4)).
+- The answer to a query with a prefix length of 0 is one for such queries only, and so is the answer to a query
+  without the option, or with one that is not sent on, for the queries without it.
+- A subnet that has a prefix and no address bits names no network: the upstream answers such a query for one that it
+  chose ([RFC 7871 §7.3](https://www.rfc-editor.org/rfc/rfc7871#section-7.3)). With a scope above 0 its answer is one
+  for such queries only, and such a query gets no answer that a subnet with address bits got with a scope above 0.
+
+A query gets the answer to a query with its own subnet, or else the one for the longest network that holds its
+subnet ([RFC 7871 §7.3.2](https://www.rfc-editor.org/rfc/rfc7871#section-7.3.2)), and asks the upstream if there is
+none. For one name and type the answers of 100 subnets of each address family are kept
+([RFC 7871 §11.3](https://www.rfc-editor.org/rfc/rfc7871#section-11.3)): the answer for a further subnet is not kept
+until one of them has expired. Each is an entry of the cache (`caching.maxItemsCount`), and so is the list of them
+that a name has: when a full cache drops that list before the answers, the name can keep more for a time, and the
+cache never more than its limit. Prefetching renews an answer with the subnet that it was asked for with, and
+counts the queries that each subnet's answer is given to on their own (`caching.prefetchThreshold`).
+
+An upstream can refuse a query for its client subnet (REFUSED), for example for a prefix that is longer than it takes.
+Blocky then asks that upstream again with an ECS option that has no address, a prefix length of 0
+([RFC 7871 §7.1.3](https://www.rfc-editor.org/rfc/rfc7871#section-7.1.3)), so that the upstream adds no subnet of
+Blocky's own address either. The answer is one for the queries with that very subnet: for another subnet the upstream
+is asked with it.
+
+A reply of an upstream whose ECS option names another subnet than its query had is not taken
+([RFC 7871 §7.3](https://www.rfc-editor.org/rfc/rfc7871#section-7.3)), and neither is one with more than one ECS
+option to a query that has the option, or one to any query with more than one OPT record or with an OPT record
+outside its additional section ([RFC 6891 §6.1.1](https://www.rfc-editor.org/rfc/rfc6891#section-6.1.1)): that
+upstream has given no reply to the query. Of a reply to a query without the option no ECS option is read.
+
+The reply to a query without an ECS option has none, and the reply to a query with an ECS option has that option
+([RFC 7871 §7.2.2](https://www.rfc-editor.org/rfc/rfc7871#section-7.2.2)). A query that Blocky
+[refuses](#queries-that-blocky-refuses) for its OPT record gets Blocky's own OPT record, without the option. The scope
+of the option is never wider than the network within which blocky gives the same answer to another client
+([RFC 7871 §7.2.1](https://www.rfc-editor.org/rfc/rfc7871#section-7.2.1)):
+
+- the whole prefix, when the option names, with a full prefix, the address of the client that blocky answered: the
+  address that the query came from, or the one that `ecs.useAsClient` took from the option. What blocky does by
+  client, such as blocking, is for that address alone;
+- 0, which says every address of the family, only where the answer is tied to no network: no subnet went to the
+  upstream, the upstream's answer has a scope of 0, or the reply has no answer, as a failure to any other client;
+- that of the upstream's answer, when that was made for the network of the option, a part of it or one around it:
+  with `ecs.forward`, or with a mask and an option for the client's own network, also when the answer comes from
+  the cache;
+- the prefix of the subnet that went to the upstream, and no more than the option's own, when the answer was made
+  for another network than the option names: a mask's subnet in the place of the client's, or a subnet that has
+  none of the option's address bits left, and for an option of the other address family its whole prefix.
+
+An option that names a prefix and no address is told the address that its answer was made for, within its prefix,
+with the scope of that answer, or scope 0 for a reply without an answer
+([RFC 7871 §7.3](https://www.rfc-editor.org/rfc/rfc7871#section-7.3)): the subnet that a mask sent, or with
+`ecs.forward` the address in the upstream's reply.
+
 !!! example
 
     ```yaml
@@ -905,12 +1758,100 @@ EDNS Client Subnet (ECS) configuration parameters:
       ipv6Mask: 128
     ```
 
+## EDNS options
+
+An EDNS option is between the two hosts of one message
+([RFC 6891 §6.1.1](https://www.rfc-editor.org/rfc/rfc6891#section-6.1.1)). Blocky sends an option of a client's query
+on to an upstream, and passes an option of an upstream's reply on to the client, only where the RFC of the option has a
+resolver do so:
+
+- DAU, DHU and N3U ([RFC 6975](https://www.rfc-editor.org/rfc/rfc6975#section-4.2)) go to the upstream; with
+  `dnssec.validate` they go with what Blocky's own validator supports added to the client's list
+- the key tag ([RFC 8145](https://www.rfc-editor.org/rfc/rfc8145#section-4.2)) goes to the upstream with a DNSKEY query;
+  with `dnssec.validate` the key tags of Blocky's own trust anchors for that zone go beside a client's list that differs
+- extended DNS errors ([RFC 8914](https://www.rfc-editor.org/rfc/rfc8914#section-3)) go to the client, with `upstream`
+  at the start of their text, which tells them from Blocky's own, and with no more than 200 octets of text, as
+  Blocky's own have
+
+Every other option stays on its hop: DNS cookies, the TCP keepalive timeout, padding, NSID and the other options that
+have an RFC, and every option that has none, such as a vendor's or one for local use. The client subnet is not part of
+this rule: the [ECS settings](#edns-client-subnet-options) decide about it. The OPT record of a reply is Blocky's own,
+with its payload size and the DO bit of the query.
+
+A setup that relies on an option without an RFC going through, for example a device identifier that a router adds for
+a filtering upstream, names its code:
+
+| Parameter           | Type        | Mandatory | Default value | Description                                                                                                                                |
+| ------------------- | ----------- | --------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| edns.forwardOptions | list of int | no        | empty         | Codes of EDNS options without an RFC that go to an upstream with a client's query, and back to the client with the upstream's answer to it |
+
+!!! example
+
+    ```yaml
+    edns:
+      forwardOptions:
+        - 20292
+    ```
+
+A query that carries an option that is named here is neither answered from the cache nor kept in it, as the upstream
+may answer by the value of the option. Where a router adds such an option to every query, nothing is cached for the
+clients behind it.
+
+A failure reply of an upstream passes on no option but its extended DNS errors, and a reply from the cache has no
+option of the upstream's: an OPT record is not cached
+([RFC 6891 §6.1.1](https://www.rfc-editor.org/rfc/rfc6891#section-6.1.1)).
+
+A reply that would be longer than the client takes over UDP goes without its extended DNS errors, Blocky's own too, and
+without an option that is named here: "servers SHOULD truncate messages by dropping EDE options before dropping other
+data from packets" ([RFC 8914 §3](https://www.rfc-editor.org/rfc/rfc8914#section-3)). It has the TC bit set if it lost
+an extended DNS error, and the client that asks again over TCP gets them all. The loss of an option that is named here
+does not set it ([RFC 2181 §9](https://www.rfc-editor.org/rfc/rfc2181#section-9)).
+
+An option that has an RFC cannot be named: Blocky does with it what its RFC says. The codes that are refused follow the
+[IANA registry](https://www.iana.org/assignments/dns-parameters/dns-parameters.xhtml#dns-parameters-11): when an option
+gets an RFC, a later release of Blocky refuses its code, and a configuration that names it has to drop it.
+
 ## Special Use Domain Names
 
 SUDN (Special Use Domain Names) are always enabled by default as they are required by various RFCs.
 Some RFCs have optional recommendations, which are configurable as described below.
 However, you can completely deactivate the blocking of SUDN by setting enable to false.
 Warning! You should only disable this if your upstream DNS server is local, as it shouldn't be disabled for remote upstreams.
+
+This also covers [RFC 9462 (Discovery of Designated Resolvers)](https://www.rfc-editor.org/rfc/rfc9462): queries
+for any name in `resolver.arpa.` (e.g. `_dns.resolver.arpa.`) are answered locally with NODATA and never
+forwarded upstream. Without this, stub resolvers (notably recent iOS/Android) can pick up a DDR answer from the
+upstream and silently upgrade to that upstream, bypassing blocky.
+
+The following zones from the [IANA Locally-Served DNS Zones
+registry](https://www.iana.org/assignments/locally-served-dns-zones/) are answered locally as empty zones ([RFC
+6303](https://www.rfc-editor.org/rfc/rfc6303)): the private and shared IPv4 reverse zones (`10.in-addr.arpa.`,
+`16.172.in-addr.arpa.` to `31.172.in-addr.arpa.`, `168.192.in-addr.arpa.`, `64.100.in-addr.arpa.` to
+`127.100.in-addr.arpa.`), the link-local reverse zones (`254.169.in-addr.arpa.`, `8.e.f.ip6.arpa.` to
+`b.e.f.ip6.arpa.`), the loopback reverse zones (`127.in-addr.arpa.` and the zone of `::1`), the other reverse zones of
+the registry (`0.in-addr.arpa.`, `255.255.255.255.in-addr.arpa.`, the zone of `::`, `d.f.ip6.arpa.` for locally assigned
+unique local addresses, and the documentation prefixes `2.0.192.in-addr.arpa.`, `100.51.198.in-addr.arpa.`,
+`113.0.203.in-addr.arpa.` and `8.b.d.0.1.0.0.2.ip6.arpa.`), `home.arpa.` ([RFC
+8375](https://www.rfc-editor.org/rfc/rfc8375)) and `service.arpa.` ([RFC 9665](https://www.rfc-editor.org/rfc/rfc9665),
+used by Thread and Matter devices). The zone apex holds only an SOA record, every name below it is NXDOMAIN, and
+negative answers carry the zone's SOA with a TTL of 5 minutes, so downstream caches can cache them. In the loopback
+reverse zones, the reverse names of `127.0.0.1` and `::1` hold `PTR localhost.`, and they and the names above them
+exist. A name in these zones that [custom DNS](#custom-dns) or the [hosts file](#hosts-file) has records for exists,
+including the reverse name of its address and a name that a custom DNS `rewrite` maps to it: queries for its other types
+get NODATA instead. The names above it in the zone exist as well, and so do the names above a zone mapped with
+`conditional`, directly or through a `rewrite`, and the keys of a `rewrite` of `conditional` or custom DNS with the
+names above them: they get NODATA rather than NXDOMAIN. For `home.arpa.` and `service.arpa.`, DS queries for the zone
+apex are forwarded, as their RFCs require, so DNSSEC-validating clients receive the parent zone's proof that the zones
+are unsigned. For the reverse zones they are answered locally with NODATA, because many public resolvers answer them
+without that proof. DNSSEC-validating clients behind blocky need these reverse zones as negative trust anchors or local
+zones, which most validators configure by default.
+
+If a local server answers one of these zones, for example a router for the reverse zone of its LAN, or a Thread border
+router acting as SRP registrar for `default.service.arpa.`, map the zone to it with
+[`conditional`](#conditional-dns-resolution). Conditional mappings take precedence over this handling, so the rest of
+the special-use domain protection stays enabled. With `fallbackUpstream`, a query that the mapped server fails to answer
+(no reply, SERVFAIL or REFUSED) gets that failure rather than the zone's negative answer, which downstream caches would
+keep after the server has recovered. Custom DNS with `fallbackUpstream` does the same for an alias whose target fails.
 
 Configuration parameters:
 
@@ -944,11 +1885,25 @@ When DNSSEC validation is enabled, Blocky will:
 - Set the DNSSEC OK (DO) bit on all upstream queries to request DNSSEC records
 - Validate cryptographic signatures (RRSIG records) in DNS responses
 - Verify the chain of trust from root to the queried domain using DNSKEY and DS records
-- Validate authenticated denial of existence using NSEC/NSEC3 records for NXDOMAIN and NODATA responses
-- Validate wildcard expansions according to RFC 4035 §5.3.4
-- Return SERVFAIL for responses with invalid DNSSEC signatures (Bogus)
+- Validate authenticated denial of existence using NSEC/NSEC3 records for NXDOMAIN and NODATA responses, taking them only from the zone that holds the name (RFC 4035 §5.4, RFC 6840 §4.1). A NODATA response needs a record that lists neither the queried type nor CNAME (RFC 6840 §4.3)
+- Accept what a wildcard gives a name, a record set or the answer that it has no data of the type, only with the NSEC/NSEC3 proof that the name does not exist and that this wildcard is the one that answers for it, and an NXDOMAIN response only with the proof that no wildcard does (RFC 4035 §5.3.4 and §5.4, RFC 5155 §8.4, §8.7 and §8.8)
+- Validate every record set of the answer and authority sections. The response has the result of its answer, the lowest of the record sets that answer the question. Every other record set that it carries must be authentic beside a Secure answer, and none of them may fail validation, or the response is refused as Bogus (RFC 4035 §3.2.3)
+- Accept as the answer only the records that answer the question: those of the queried name and type, or the CNAME chain that leads to them, with a response code that fits. For a DS query, the CNAME record of the queried name is the answer too if the response holds nothing else: a name that has a CNAME record has no other data, so it is no delegation (RFC 1034 §3.6.2). A response that goes on to the target of the CNAME must hold the DS records of the target or the proof that it has none
+- Leave an NS record set without signature in the authority section, which some forwarders add to their answers, out of the validation instead of failing the response for it, and remove it from a response that gets the AD flag
+- Return the answer to a query for RRSIG records without validating it, and without the AD flag: nothing signs these records
+- Pass on a reply with which the upstream reports a failure (SERVFAIL, REFUSED or any other RCODE than NOERROR, NXDOMAIN and YXDOMAIN) without validating it, with its RCODE and its extended DNS errors: it is no answer, and no validation failure
+- Return SERVFAIL for responses that fail validation (Bogus): those with invalid DNSSEC signatures and, for a name below a trust anchor, those whose validation cannot be completed, for example because a DNSKEY or DS lookup fails (RFC 4035 §5.5). Before that, the upstream is asked for the response once more (see [Validation Results](#validation-results))
+- Return the data without validating it, and without the AD flag, to a client that set the Checking Disabled (CD) bit, since that client validates itself (RFC 4035 §3.2.2)
 - Set the Authenticated Data (AD) flag only after successful validation
-- Add Extended DNS Error (EDE) codes per RFC 8914 when validation fails
+- Remove the records of the additional section, except the EDNS OPT record, from a response that gets the AD flag: nothing validates them, and the flag does not cover them (RFC 4035 §3.2.3)
+- Send no record set of a response that gets the AD flag with a longer TTL than its signature allows: the TTL that the zone signed, and no longer than the time until the signature expires (RFC 4035 §5.3.3). Blocky's own cache holds the response for no longer than that either, whatever `caching.minTime` is (see [Caching](#caching)), and a cached response is validated again every time it is served
+- Add the Extended DNS Error (EDE) code per RFC 8914 that says why validation failed (see [Validation Results](#validation-results))
+
+Independently of this setting, Blocky normalizes every response against the DNSSEC-related bits of the query it answers, because the client's DO bit is not necessarily the one used towards the upstream:
+
+- The DNSSEC records (RRSIG, DNSKEY, DS, NSEC, NSEC3) are stripped from the response of a client that did not set the DO bit, unless that client explicitly queried for one of those types or sent an ANY query (RFC 4035 §3.2.1, RFC 3225 §3). Validation is unaffected: the DO bit is still set towards the upstream
+- The DO bit of the query is copied into the response (RFC 3225 §3)
+- The AD flag is only reported to clients that asked for the validation result by setting the DO or AD bit (RFC 6840 §5.8)
 
 ### RFC Compliance
 
@@ -974,9 +1929,9 @@ DNSSEC validation protects against:
 | Parameter                 | Type          | Mandatory | Default value | Description                                                                                       |
 | ------------------------- | ------------- | --------- | ------------- | ------------------------------------------------------------------------------------------------- |
 | dnssec.validate           | bool          | no        | false         | Enable DNSSEC validation                                                                          |
-| dnssec.maxChainDepth      | uint          | no        | 10            | Maximum domain label depth for chain of trust validation (DoS protection)                         |
-| dnssec.cacheExpirationHours | uint        | no        | 1             | How long to cache validation results in hours                                                     |
-| dnssec.maxUpstreamQueries | uint          | no        | 30            | Maximum upstream DNS queries per validation request (DoS protection)                              |
+| dnssec.maxChainDepth      | uint          | no        | 10            | Maximum number of zones in a chain of trust below its trust anchor (DoS protection)               |
+| dnssec.cacheExpirationHours | uint        | no        | 1             | How long to cache validation results at most, in hours. What validation found about a zone is dropped earlier, when the TTL or the signature of the records that proved it ends |
+| dnssec.maxUpstreamQueries | uint          | no        | 30            | Maximum upstream DNS queries (DNSKEY/DS lookups) that the validation for one client query makes (DoS protection) |
 | dnssec.maxNSEC3Iterations | uint          | no        | 150           | Maximum NSEC3 hash iterations allowed (DoS protection, per RFC 5155 §10.3)                        |
 | dnssec.clockSkewToleranceSec | uint       | no        | 3600          | Clock skew tolerance in seconds for signature validation (per RFC 6781 §4.1.2)                    |
 | dnssec.trustAnchors       | string array  | no        | []            | Custom trust anchors (DNSKEY or DS records). Empty array uses built-in root trust anchors         |
@@ -985,9 +1940,10 @@ DNSSEC validation protects against:
 
 DNSSEC validation can be computationally expensive and requires additional DNS queries. Blocky includes several protections against DoS attacks:
 
-- **maxChainDepth**: Limits validation depth for deeply nested domains (e.g., prevents validation of `a.b.c.d.e.f.g.h.i.j.example.com`)
-- **maxUpstreamQueries**: Limits the number of upstream queries (DNSKEY/DS lookups) per validation to prevent query amplification
+- **maxChainDepth**: Limits the chain of delegated zones that validation follows below a trust anchor. Labels that are no zone of their own, like those of `a.b.c.d.e.f.g.h.i.j.example.com` inside the zone `example.com`, are not counted: `maxUpstreamQueries` bounds the lookups for them
+- **maxUpstreamQueries**: Limits the number of upstream queries (DNSKEY/DS lookups) that the validation for one client query makes, to prevent query amplification. A response that is asked for a second time (see [Validation Results](#validation-results)) is validated with the queries that the first validation left
 - **maxNSEC3Iterations**: Limits NSEC3 hash iterations to prevent CPU exhaustion attacks
+- **Work per client query**: Makes at most 8 tries, each of one signature with one key, to verify one record set, and for one client query verifies at most 128 signatures and computes at most 128 NSEC3 hashes. The DNSKEY and DS lookups made for the response count towards these limits, and so does the validation of a response that is asked for a second time. The limits are not configurable. A response that needs more is Bogus, and what its validation finds after it ran out is not cached
 - **Validation caching**: Caches validation results to avoid repeated expensive validations
 
 ### Clock Skew Tolerance
@@ -1019,10 +1975,78 @@ Blocky classifies DNSSEC validation results into four categories:
 
 | Result          | Description                                                          | Response Handling                        |
 | --------------- | -------------------------------------------------------------------- | ---------------------------------------- |
-| **Secure**      | Valid DNSSEC signatures and complete chain of trust                  | AD flag set, response returned           |
-| **Insecure**    | Domain is not signed with DNSSEC (no RRSIG records)                  | AD flag cleared, response returned       |
-| **Bogus**       | Invalid DNSSEC signatures or broken chain of trust                   | SERVFAIL returned with EDE code          |
-| **Indeterminate** | Validation could not be completed (e.g., network errors, budget exceeded) | AD flag cleared, response returned |
+| **Secure**      | Valid DNSSEC signatures and complete chain of trust for every part of the response | AD flag set, response returned           |
+| **Insecure**    | The domain, or a part of the answer such as the target of a CNAME, is in a zone that its parent zone proves to be unsigned, or that has DS records, none with both a key algorithm and a digest type that blocky supports (see [Supported Algorithms](#supported-algorithms)), or is a name that does not exist in a range that NSEC3 Opt-Out leaves open for unsigned delegations (RFC 5155 §9.2) | AD flag cleared, response returned       |
+| **Bogus**       | Invalid DNSSEC signatures or broken chain of trust, missing signatures or proofs in a signed zone, records that do not answer the question, a validation that needs more work than its limits allow (see [DoS Protection](#dos-protection)), or, for a name below a trust anchor, a validation that cannot be completed because a DNSKEY or DS lookup fails (RFC 4035 §5.5) | SERVFAIL returned with the EDE code that says why (see below), response type `BOGUS` |
+| **Indeterminate** | No trust anchor is above the name, so nothing says whether its zone is signed (RFC 4033 §5). This needs custom trust anchors without one for the root: no lookup is made for such a name | AD flag cleared, response returned |
+
+Many validation failures are transient (RFC 4035 §4.7): a response that fails validation says that the response is
+bad, not that the name is. A resolver may leave out a part of what a zone sent in one response and send it whole in
+the next, and a query whose response lacks NSEC records of the proof that a name or type does not exist must be sent
+again (RFC 4035 §5.4). So before Blocky answers SERVFAIL, it asks the upstream for the response once more, not its
+own cache, which holds the one that failed, and validates the second response. What that validation finds is what
+the client gets:
+
+- Both validations together stay within the limits of one (see [DoS Protection](#dos-protection)), and a response
+  whose validation ran out of one of them is not asked for again.
+- A response is not asked for again either when a DNSKEY or DS lookup of its validation ended without a reply or
+  with a reply that reports a failure, such as SERVFAIL or REFUSED, whatever else is wrong with the response:
+  asking again would make that lookup again and wait for it again. The upstream made its own tries for it (RFC 9520
+  §3.1), and the client gets its SERVFAIL after one wait for them.
+- The cache holds the second response in the place of the first, if it is one that can be cached.
+- A query that fails validation twice, because its second response failed too or did not come, or once because a
+  lookup got no reply (or one that reports a failure), is answered SERVFAIL for the next second, with the EDE code
+  of that failure, without further upstream queries and without validating again (RFC 4035 §4.7, RFC 9520 §3.2
+  and §3.4). Each time it fails so again within a minute after that, with no response that validated in between,
+  the time doubles, up to a minute: a failure that passes costs a second, and one that stays is asked once a
+  minute. The two times are not configurable. Blocky keeps up to 1000 such queries, each for the upstream group of
+  its client and in the form in which it was sent: a query for the same name and type with other flags, another
+  class or other EDNS data is asked as usual, and so is one of a client that sets the CD bit. A validation that ran
+  out of its limits (see [DoS Protection](#dos-protection)) is not kept. Other names of a zone that fails
+  validation cost two upstream queries and two validations each.
+- With [DNS64](#dns64), the AAAA response and the A response that AAAA records are synthesized from are validated
+  one after the other, each as a response of its own, with a second ask and limits of its own (see
+  [DoS Protection](#dos-protection)). When one of the two fails validation, the client gets its SERVFAIL, and
+  nothing is synthesized. Neither response is validated for a client that sets the CD bit: unless it sets the DO
+  bit too, synthesis goes on with the two responses as they are.
+
+Validation needs an upstream resolver that passes on every DNSSEC record of an answer. When a resolver leaves a part
+of a proof out of both responses, the query is answered SERVFAIL although the zone is signed correctly, and nothing
+that Blocky could ask differently changes that.
+
+A DNSKEY or DS lookup fails when it gets no reply, or a reply that does not answer it: a truncated one, one without the
+DNSKEY records of the zone, or, for DS records, one with neither the records nor NSEC/NSEC3 records that deny them. A
+reply that reports a failure, with SERVFAIL, REFUSED or any other code than NOERROR, NXDOMAIN and YXDOMAIN, counts as no
+reply: with it the upstream says that it failed, after its own tries. Blocky asks once more for a reply that came and
+did not answer, within `maxUpstreamQueries`. A lookup whose two tries both got such a reply is followed by the second
+ask for the response, as any validation failure is; a lookup whose first or second try got no reply is not. Blocky
+caches nothing of a zone for a lookup that failed: only the query that needed it gets SERVFAIL, and the next query,
+after the refusal described above, validates again. Records that came and do not verify are different: when the last
+validation for a query finds them so, their zone is Bogus for a minute. The EDE code of the SERVFAIL tells the reason,
+for the response that was validated last:
+
+| EDE code                           | Reason                                                                                         |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `22 (No Reachable Authority)`      | A DNSKEY or DS lookup got no reply from the upstream (an error or a timeout), or one that reports a failure, such as SERVFAIL or REFUSED |
+| `23 (Network Error)`               | The reply to a DNSKEY or DS lookup came truncated, or the reply to a DS lookup had the code YXDOMAIN |
+| `9 (DNSKEY Missing)`               | The reply to a DNSKEY lookup had the code YXDOMAIN, or did not hold the DNSKEY records of the zone |
+| `12 (NSEC Missing)`                | The reply to a DS lookup held neither the DS records nor NSEC/NSEC3 records that deny them     |
+| `10 (RRSIGs Missing)`              | A record set of a signed zone came without signature                                           |
+| `7 (Signature Expired)`            | Every signature of a record set verifies, and has expired                                      |
+| `8 (Signature Not Yet Valid)`      | Every signature of a record set verifies, and is not yet valid                                 |
+| `1 (Unsupported DNSKEY Algorithm)` | Every signature of a record set is of an algorithm, or names a key, that blocky cannot verify with |
+| `6 (DNSSEC Bogus)`                 | Any other failure, also a record set whose signatures fail for different reasons               |
+
+A `BOGUS` result means blocky could not obtain a trustworthy answer, so it counts as an **error**
+in the [statistics](#statistics) — not as a block. A domain whose operator has misconfigured DNSSEC
+is not something blocky blocked, and never appears in `topBlockedDomains`.
+
+!!! note "Upgrading"
+
+    Validation failures previously used the `BLOCKED` response type, which counted them as blocks
+    and reported them to clients as Extended DNS Error `15 (Blocked)` instead of `6 (DNSSEC
+    Bogus)`. Query log rows written before the upgrade keep the old value, so a dashboard grouping
+    by response type shows `BLOCKED` and `BOGUS` side by side for the retention period.
 
 ### Trust Anchors
 
@@ -1044,6 +2068,11 @@ Trust anchors can be specified in two formats:
 !!! warning
     Specifying custom trust anchors **replaces** the default root trust anchors. If you need to validate both public domains and private zones, you must include both the root trust anchors and your custom anchors.
 
+With a trust anchor for a zone and another for a zone below it, the closest one decides: the data of the lower zone and the zones below it is validated through the lower trust anchor alone, and neither signatures nor proofs of non-existence from a zone above it are accepted for that data. RFC 6840 §5.10 leaves this choice to the validator and suggests accepting any trust anchor that succeeds; Blocky follows the "closest encloser" policy of its Appendix C.1, as Unbound does. Two consequences:
+
+- A lower trust anchor that is out of date makes its zone fail validation, even where the chain of trust from the root would validate it.
+- Trust anchors apply to every client group. If some clients are sent to upstreams that serve the public records of a name that has a trust anchor for a private zone (split horizon), those records fail validation for them.
+
 ### Supported Algorithms
 
 Blocky supports the following DNSSEC algorithms per RFC 8624:
@@ -1051,12 +2080,16 @@ Blocky supports the following DNSSEC algorithms per RFC 8624:
 | Algorithm | ID | Status | Security Level |
 | --------- | -- | ------ | -------------- |
 | RSASHA1   | 5  | Deprecated (still supported) | Weak |
+| RSASHA1-NSEC3-SHA1 | 7 | Deprecated (still supported) | Weak |
 | RSASHA256 | 8  | Recommended | Moderate |
 | RSASHA512 | 10 | Recommended | Moderate |
 | ECDSAP256SHA256 | 13 | Recommended | Strong |
 | ECDSAP384SHA384 | 14 | Recommended | Strong |
 | ED25519   | 15 | Recommended | Very Strong |
-| ED448     | 16 | Recommended | Strongest |
+
+Blocky verifies no signature of another algorithm, ED448 (16) among them. It uses a DS record only if it supports both the key algorithm and the digest type of that record: SHA-1 (1), SHA-256 (2) or SHA-384 (4). A zone that has DS records of which blocky uses none is treated as Insecure, like an unsigned zone (RFC 4035 §5.2, RFC 6840 §5.2). In a zone that has a DS record that blocky uses, a signature of another algorithm is left out: a record set is validated with its other signatures, and fails validation if it has none (RFC 6840 §5.11).
+
+RSASHA256 and RSASHA512 keys are used with public exponents up to 2^32+1, RSASHA1 and RSASHA1-NSEC3-SHA1 keys with exponents up to 2^31-1. A signature made with a larger exponent does not verify, and a zone whose DS records name only keys with larger exponents, all of them in its DNSKEY record set, is treated as Insecure.
 
 Blocky automatically selects the strongest available algorithm when multiple signatures are present, providing protection against algorithm downgrade attacks per RFC 6840 §5.11.
 
@@ -1072,7 +2105,7 @@ Recommendations:
 
 - Start with `cacheExpirationHours: 1` and increase if validation overhead is acceptable
 - Monitor upstream query count with the `maxUpstreamQueries` metric
-- Use `prefetching` in the caching resolver to pre-validate popular domains
+- Use `prefetching` in the caching resolver to keep the responses of popular domains in the cache; a prefetched response is validated when it is served, not before
 - Consider disabling for high-volume recursive resolvers if performance is critical
 
 ### Examples
@@ -1166,7 +2199,7 @@ Blocky exposes Prometheus metrics for DNSSEC validation:
 
 - Increase `maxUpstreamQueries` for domains with complex delegation chains
 - Check if upstream servers are slow to respond (may require multiple retries)
-- Increase `maxChainDepth` for deeply nested subdomains
+- Increase `maxChainDepth` for names below a long chain of delegated zones
 
 **Problem**: Signatures rejected as "expired" or "not yet valid" despite being valid
 
@@ -1184,7 +2217,8 @@ DNS64 (RFC 6147) enables IPv6-only clients to access IPv4-only services by synth
 When DNS64 is enabled, Blocky will:
 
 - Intercept AAAA queries and check if native IPv6 records exist
-- If no native AAAA records are found, query for A records
+- If no native AAAA records are found, query for A records, with the client's own query: its flags and its EDNS
+  options, such as an [ECS option](#edns-client-subnet-options), go to the upstream as they do with the AAAA query
 - Synthesize AAAA records by embedding IPv4 addresses into configured IPv6 prefixes
 - Return synthesized AAAA records with proper TTL and DNSSEC handling
 - Preserve CNAME/DNAME chains in synthesized responses
@@ -1198,7 +2232,7 @@ When DNS64 is enabled, Blocky will:
 
 Blocky's DNS64 implementation complies with:
 
-- **RFC 6147** (DNS64 specification): Non-validating mode implementation
+- **RFC 6147** (DNS64 specification): Non-validating mode, and validating resolver mode (Section 5.5) when [DNSSEC validation](#dnssec-validation) is enabled, except that the AD bit is never set on a synthesized response
 - **RFC 6052** (IPv4-to-IPv6 address embedding): All six prefix lengths supported (/32, /40, /48, /56, /64, /96)
 - **RFC 8914** (Extended DNS Errors): Synthesized responses include EDE code 4 (Forged Answer)
 
@@ -1289,17 +2323,26 @@ You can configure a custom exclusion set using the `dns64.exclusionSet` paramete
         - 64:ff9b::/96   # Includes configured prefix
     ```
 
-### DNSSEC Handling (Non-Validating Mode)
+### Lookups that fail
 
-DNS64 operates in **non-validating mode** and handles DNSSEC as follows:
+DNS64 asks for the AAAA records and, if there are none, for the A records:
 
+- **The AAAA lookup**: NXDOMAIN is returned. Any other RCODE but SERVFAIL counts as an empty answer and leads to the A lookup (RFC 6147 Section 5.1.2). SERVFAIL ends the query, and so does a lookup without a reply, which counts as SERVFAIL (Section 5.1.3). Section 5.1.2 would go on to the A lookup after these too. Blocky does not: a SERVFAIL may be a failure of validation, at Blocky or at the upstream, which Section 5.5 answers with SERVFAIL
+- **The A lookup**: a reply with any RCODE but NOERROR is returned for the AAAA question (Section 5.1.6), one above 15 as SERVFAIL. A lookup without a reply ends the query in SERVFAIL (Sections 5.1.3 and 5.1.6)
+
+### DNSSEC Handling
+
+DNS64 handles DNSSEC as follows:
+
+- **Validation**: With [DNSSEC validation](#dnssec-validation) enabled, the AAAA response and the A response are validated before synthesis, as any other response is (RFC 6147 Section 5.5); if either fails, SERVFAIL is returned and nothing is synthesized. Neither is validated for a client that sets the CD bit: unless it sets the DO bit too, synthesis goes on with the two responses as they are
 - **DO bit**: Copied from original AAAA query to A query (preserves client's DNSSEC request)
 - **CD bit**: Copied from original AAAA query to A query (preserves checking-disabled flag)
+- **DO and CD bits both set**: No synthesis, for a client that validates and synthesizes itself (RFC 6147 Section 5.5)
 - **AD bit**: Always **cleared** in synthesized responses (synthesis breaks authentication)
 - **Extended DNS Error**: Synthesized responses include EDE code 4 (Forged Answer)
 
-!!! info "Future: DNSSEC-Aware DNS64"
-    Future enhancement may implement RFC 6147 Section 3 (DNSSEC-aware operation), where DNS64 can validate DNSSEC signatures and set the AD bit appropriately for synthesized responses. The current non-validating mode is suitable for most deployments.
+!!! info "Future: AD Bit for Synthesized Responses"
+    Future enhancement may set the AD bit for synthesized responses whose AAAA and A responses both validated (RFC 6147 Section 5.5).
 
 ### Performance Considerations
 
@@ -1307,10 +2350,108 @@ DNS64 adds overhead to DNS resolution:
 
 - **Additional A query**: Every AAAA query that requires synthesis triggers an additional A query
 - **Caching is critical**: Enable caching to minimize upstream query load
-- **Cache hit rate**: With caching, most AAAA queries hit the cache and avoid synthesis overhead
+- **Cache hit rate**: With caching, a repeated query gets its AAAA and A responses from the cache; the synthesis itself is done for every query. The exceptions are a query with the CD bit set, whose responses the cache does not store, and one with RD clear, which does not use the cache
 
 !!! warning "Enable Caching for DNS64"
     DNS64 without caching will **double** upstream query load (one AAAA + one A per query). Blocky will log a warning if DNS64 is enabled without caching.
+
+## Queries that Blocky refuses
+
+A query that Blocky does not serve is refused, on every listener, with the RCODE that says why:
+
+- NOTIMP for a NOTIFY, which Blocky does not implement
+  ([RFC 1996 §3.12](https://www.rfc-editor.org/rfc/rfc1996#section-3.12))
+- FORMERR for a query without a question
+- FORMERR for a query with more than one OPT record
+  ([RFC 6891 §6.1.1](https://www.rfc-editor.org/rfc/rfc6891#section-6.1.1))
+- BADVERS, with an OPT record of version 0, for a query in another EDNS version than 0
+  ([RFC 6891 §6.1.3](https://www.rfc-editor.org/rfc/rfc6891#section-6.1.3))
+- FORMERR for a query with more than one [ECS option](#edns-client-subnet-options): the order of options has no
+  meaning, so none of them is the subnet that the query is for
+  ([RFC 6891 §6.1.2](https://www.rfc-editor.org/rfc/rfc6891#section-6.1.2),
+  [§7](https://www.rfc-editor.org/rfc/rfc6891#section-7))
+
+Such a query is not resolved: no upstream is asked for its name. It takes a token of the
+[rate limit](#rate-limiting-per-client-ip) and is in the [statistics](#statistics) as `REJECTED`. It is refused below
+the [client name lookup](#client-name-lookup), so that the statistics have it under the name of its client: with
+`clientLookup.upstream` set, it waits for the reverse lookup of its address whenever Blocky does not hold that name,
+unless the rate limit drops it. Its reply has the question of the query, where it has one, and Blocky's own OPT record
+for a query with one. It is given above the query log and the metrics, like that of `filtering` and `fqdnOnly`.
+
+A message that is refused from its header, or that cannot be read, gets its reply, if any, before all of that, with or
+without a question: one whose header announces more than one question, more than one answer or authority record or
+more than two additional records, or one with another opcode than QUERY and NOTIFY. It takes no token of the rate
+limit and is not in the statistics.
+
+## Healthcheck
+
+Blocky responds to a dedicated `healthcheck.blocky` DNS query that is
+designed for container liveness probes. It is answered on every
+listener (UDP, TCP, DoT, DoH) and for any query type with `NOERROR` and
+an empty answer section. No upstream is asked for it, and it is not in
+the query log or the metrics. A query for it that Blocky
+[refuses](#queries-that-blocky-refuses), such as one in EDNS version 1,
+is refused like any other.
+
+Without a [rate limit](#rate-limiting-per-client-ip), which is the
+default, the name is answered at the head of the resolver chain, before
+anything else, for every address: it is not in the statistics and waits
+for no lookup, so it stays cheap and is unaffected by upstream health.
+
+With the rate limit enabled, that holds for a probe alone: a query to a
+DNS listener (UDP, TCP or DoT) from a loopback address, which is one
+from this host, or from an address in the limit's `allowlist`. It takes
+no token and is never dropped. `blocky healthcheck` and the
+`HEALTHCHECK` of the container image ask a DNS listener from a loopback
+address, unless `ports.dns` names an address that is not one.
+
+That is for a reason of security. The limiter keeps a bounded number of
+buckets, and a flood from source addresses that are not real can fill
+them; every address that is new is dropped then. Were the probe dropped
+too, such a flood would make a Blocky that serves fail its own liveness
+probe and be restarted.
+
+Every other query for the name is then a query like any other for the
+limit and the statistics: unless its address is in `allowlist`, it
+takes a token and is dropped when the bucket of its address is empty,
+or when the store is full and holds no bucket for it. A reply to every
+address above the limiter would be a reply without a limit, and over
+UDP the source address of a query can be forged. A reply over UDP is no
+larger than the query, so nothing is amplified. Over HTTP (DoH and
+`/api/query`) the name is never a probe's then, because a reverse proxy
+on this host asks from a loopback address for callers that are not this
+host.
+
+Like every query, it is then answered below the
+[client name lookup](#client-name-lookup), so that the statistics have
+it under the name of its client: with `clientLookup.upstream` set, it
+waits for the reverse lookup of its address whenever Blocky does not
+hold that name, and a probe can fail while that upstream does not
+answer. With a rate limit, a probe therefore asks a DNS listener, and
+one on another host, or one that asks another address of this host than
+a loopback one, belongs in `rateLimit.allowlist`.
+
+!!! example
+
+    ```sh
+    dig @<blocky-host> -p <dns-port> healthcheck.blocky A +short
+    ```
+
+    Returns no answer records but `status: NOERROR` — probes should
+    test for `status: NOERROR`, not for any record content.
+
+!!! tip "Docker / Kubernetes liveness probe"
+
+    A liveness probe should treat a `NOERROR` response as healthy.
+    Example for Docker Compose:
+
+    ```yaml
+    healthcheck:
+      test: ["CMD", "dig", "@127.0.0.1", "-p", "53", "healthcheck.blocky", "+short", "+tries=1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    ```
 
 ## SSL certificate configuration (DoH / TLS listener)
 
@@ -1318,8 +2459,6 @@ See [Wiki - Configuration of HTTPS](https://github.com/0xERR0R/blocky/wiki/Confi
 for detailed information, how to create and configure SSL certificates.
 
 DoH url: `https://host:port/dns-query`
-
---8<-- "docs/includes/abbreviations.md"
 
 ## Sources
 
@@ -1388,6 +2527,26 @@ Configures how HTTP(S) sources are downloaded:
 | readHeaderTimeout | duration | no        | 20s           | Download request header read timeout           |
 | attempts     | int      | no        | 3             | How many download attempts should be performed |
 | cooldown     | duration | no        | 500ms         | Time between the download attempts             |
+| cachePath    | path     | no        | (empty)       | Directory for an on-disk cache of downloaded sources (see below) |
+
+`cachePath` (default: empty): directory for an on-disk cache of downloaded sources. When set, blocky sends HTTP
+conditional requests (`If-None-Match` / `If-Modified-Since`) and skips re-downloading unchanged lists, serves a source
+from disk when its host is temporarily unreachable, and — with `loading.strategy: fast` — seeds lists from disk on
+startup so it can answer queries immediately. Validators are kept in memory and reset on restart, so the first refresh
+after a restart re-downloads each source. When unset, downloads are fully stateless (nothing is written to disk).
+Mount this directory on a persistent volume in containerized setups.
+Note: when you remove or change a source URL, its previous cache file is left on disk — blocky does not delete orphaned cache files automatically. They are harmless and bounded; clear the cache directory manually if you want to reclaim the space.
+
+!!! warning "The directory must be writable by blocky"
+
+    If blocky cannot write to `cachePath`, it logs
+    `cannot create temp cache file in <path>, serving without caching` and keeps
+    resolving normally — only the on-disk cache is disabled, so this degrades
+    performance rather than breaking DNS.
+
+    In Docker, blocky runs as **UID 100**. Use the pre-created `/app/cache` directory
+    with a named volume, or make your own path writable by UID 100. See
+    [writable mounts and file permissions](installation.md#run-blocky).
 
 !!! example
 
@@ -1397,6 +2556,16 @@ Configures how HTTP(S) sources are downloaded:
         timeout: 4m
         attempts: 5
         cooldown: 10s
+        cachePath: /var/cache/blocky/lists
+    ```
+
+    In a container, prefer the pre-created cache directory and mount a named volume
+    over it (`-v blocky_cache:/app/cache`):
+
+    ```yaml
+    loading:
+      downloads:
+        cachePath: /app/cache
     ```
 
 ### Strategy

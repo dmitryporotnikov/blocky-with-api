@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -46,7 +47,8 @@ func Obfuscate(in string) string {
 	return in
 }
 
-// AnswerToString creates a user-friendly representation of an answer
+// AnswerToString creates a user-friendly representation of an answer.
+// The result is NOT obfuscated; callers that emit it to logs must wrap with Obfuscate.
 func AnswerToString(answer []dns.RR) string {
 	answers := make([]string, len(answer))
 
@@ -65,7 +67,7 @@ func AnswerToString(answer []dns.RR) string {
 		}
 	}
 
-	return Obfuscate(strings.Join(answers, ", "))
+	return strings.Join(answers, ", ")
 }
 
 // QuestionToString creates a user-friendly representation of a question
@@ -254,6 +256,27 @@ func ClientNameMatchesGroupName(group, clientName string) bool {
 	match, _ := filepath.Match(strings.ToLower(group), strings.ToLower(clientName))
 
 	return match
+}
+
+// IsFailureRcode reports whether a reply with rcode says that its server could not answer the
+// query. NOERROR, NXDOMAIN and YXDOMAIN answer it: with the data, or with the statement that
+// there is none. With every other RCODE the server failed, whatever its reason (RFC 9520 §2).
+func IsFailureRcode(rcode int) bool {
+	return rcode != dns.RcodeSuccess && rcode != dns.RcodeNameError && rcode != dns.RcodeYXDomain
+}
+
+// RcodeName returns the name of rcode, such as SERVFAIL, or its number if it has none. As the
+// RCODE of a message, 16 is BADVERS (RFC 6891 §9): BADSIG has that number as a TSIG error.
+func RcodeName(rcode int) string {
+	if rcode == dns.RcodeBadVers {
+		return "BADVERS"
+	}
+
+	if name, ok := dns.RcodeToString[rcode]; ok {
+		return name
+	}
+
+	return "RCODE " + strconv.Itoa(rcode)
 }
 
 // ExtractRecords extracts all records of type T from a DNS message's Answer section

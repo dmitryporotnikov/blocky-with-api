@@ -3,16 +3,18 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"time"
 
 	"github.com/0xERR0R/blocky/model"
+	"github.com/0xERR0R/blocky/stats"
 	"github.com/0xERR0R/blocky/util"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/mock"
 
-	. "github.com/0xERR0R/blocky/helpertest"
+	"github.com/0xERR0R/blocky/helpertest"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -23,6 +25,8 @@ var _ = Describe("API implementation tests", func() {
 		querierMock         *MockQuerier
 		listRefreshMock     *MockListRefresher
 		cacheControlMock    *MockCacheControl
+		customDNSMock       *MockCustomDNSControl
+		statsMock           *MockStatsProvider
 		sut                 *OpenAPIInterfaceImpl
 
 		ctx      context.Context
@@ -37,7 +41,11 @@ var _ = Describe("API implementation tests", func() {
 		querierMock = NewMockQuerier(GinkgoT())
 		listRefreshMock = NewMockListRefresher(GinkgoT())
 		cacheControlMock = NewMockCacheControl(GinkgoT())
-		sut = NewOpenAPIInterfaceImpl(blockingControlMock, querierMock, listRefreshMock, cacheControlMock)
+		customDNSMock = NewMockCustomDNSControl(GinkgoT())
+		statsMock = NewMockStatsProvider(GinkgoT())
+		sut = NewOpenAPIInterfaceImpl(
+			blockingControlMock, querierMock, listRefreshMock, cacheControlMock, customDNSMock, statsMock,
+		)
 	})
 
 	Describe("RegisterOpenAPIEndpoints", func() {
@@ -72,11 +80,11 @@ var _ = Describe("API implementation tests", func() {
 		When("Query is called", func() {
 			It("should return 200 on success", func() {
 				queryResponse, err := util.NewMsgWithAnswer(
-					"domain.", 123, A, "0.0.0.0",
+					"domain.", 123, helpertest.A, "0.0.0.0",
 				)
 				Expect(err).Should(Succeed())
 
-				querierMock.On("Query", ctx, "", net.IP(nil), "google.com.", A).Return(&model.Response{
+				querierMock.On("Query", ctx, "", net.IP(nil), "google.com.", helpertest.A).Return(&model.Response{
 					Res:    queryResponse,
 					Reason: "reason",
 				}, nil)
@@ -96,6 +104,34 @@ var _ = Describe("API implementation tests", func() {
 				Expect(resp200.ReturnCode).Should(Equal("NOERROR"))
 			})
 
+			When("log privacy is enabled", func() {
+				BeforeEach(func() {
+					util.LogPrivacy.Store(true)
+					DeferCleanup(func() { util.LogPrivacy.Store(false) })
+				})
+
+				It("should still return the unobfuscated response (issue #1950)", func() {
+					queryResponse, err := util.NewMsgWithAnswer(
+						"example.com.", 123, helpertest.A, "93.184.216.34",
+					)
+					Expect(err).Should(Succeed())
+
+					querierMock.On("Query", ctx, "", net.IP(nil), "example.com.", helpertest.A).Return(&model.Response{
+						Res:    queryResponse,
+						Reason: "RESOLVED (tcp+udp:1.1.1.1)",
+					}, nil)
+
+					resp, err := sut.Query(ctx, QueryRequestObject{
+						Body: &ApiQueryRequest{
+							Query: "example.com", Type: "A",
+						},
+					})
+					Expect(err).Should(Succeed())
+					resp200 := resp.(Query200JSONResponse)
+					Expect(resp200.Response).Should(Equal("A (93.184.216.34)"))
+				})
+			})
+
 			It("extracts metadata from the HTTP request", func() {
 				r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://blocky.localhost", nil)
 				Expect(err).Should(Succeed())
@@ -106,7 +142,7 @@ var _ = Describe("API implementation tests", func() {
 				ctx = context.WithValue(ctx, httpReqCtxKey{}, r)
 
 				expectedErr := errors.New("test")
-				querierMock.On("Query", ctx, "blocky.localhost", clientIP, "example.com.", A).Return(nil, expectedErr)
+				querierMock.On("Query", ctx, "blocky.localhost", clientIP, "example.com.", helpertest.A).Return(nil, expectedErr)
 
 				_, err = sut.Query(ctx, QueryRequestObject{
 					Body: &ApiQueryRequest{
@@ -114,6 +150,19 @@ var _ = Describe("API implementation tests", func() {
 					},
 				})
 				Expect(err).Should(MatchError(expectedErr))
+			})
+
+			It("should return 429 when the rate limiter dropped the query", func() {
+				querierMock.On("Query", ctx, "", net.IP(nil), "example.com.", helpertest.A).
+					Return(nil, fmt.Errorf("query resolution failed: %w", model.ErrRateLimited))
+
+				resp, err := sut.Query(ctx, QueryRequestObject{
+					Body: &ApiQueryRequest{
+						Query: "example.com", Type: "A",
+					},
+				})
+				Expect(err).Should(Succeed())
+				Expect(resp).Should(Equal(Query429TextResponse("rate limit exceeded")))
 			})
 
 			It("should return 400 on wrong parameter", func() {
@@ -250,6 +299,182 @@ var _ = Describe("API implementation tests", func() {
 				Expect(err).Should(Succeed())
 				var resp200 CacheFlush200Response
 				Expect(resp).Should(BeAssignableToTypeOf(resp200))
+			})
+		})
+	})
+
+	Describe("Stats API", func() {
+		It("returns 200 with the snapshot when enabled", func() {
+			hour := time.Date(2026, 6, 23, 10, 0, 0, 0, time.UTC)
+
+			statsMock.On("StatsEnabled").Return(true)
+			statsMock.On("Stats").Return(stats.Result{
+				// distinct values per field so a mis-wired mapping cannot pass
+				Summary: stats.Summary{
+					Queries: 21, Cached: 2, Forwarded: 3, Blocked: 4, Filtered: 5,
+					Local: 6, Dropped: 7, Errors: 8, AvgResponseMs: 9, CacheHitRate: 0.4,
+				},
+				ByResponseType: map[string]int{"RESOLVED": 1, "CACHED": 1, "BLOCKED": 1},
+				ByQueryType:    map[string]int{"A": 3},
+				ByResponseCode: map[string]int{"NOERROR": 3},
+				PerHour:        []stats.HourPoint{{Hour: hour, Queries: 10, Cached: 3, Blocked: 4, Filtered: 5}},
+				TopDomains:     []stats.NameCount{{Name: "example.com", Count: 2}},
+				Lists:          stats.ListCounts{Denylist: map[string]int{}, Allowlist: map[string]int{}},
+			})
+
+			resp, err := sut.GetStats(ctx, GetStatsRequestObject{})
+			Expect(err).Should(Succeed())
+
+			resp200, ok := resp.(GetStats200JSONResponse)
+			Expect(ok).Should(BeTrue())
+
+			Expect(resp200.Summary).Should(Equal(ApiStatsSummary{
+				Queries: 21, Cached: 2, Forwarded: 3, Blocked: 4, Filtered: 5,
+				Local: 6, Dropped: 7, Errors: 8, AvgResponseMs: 9, CacheHitRate: 0.4,
+			}))
+			Expect(resp200.PerHour).Should(ConsistOf(ApiHourPoint{
+				Hour: hour, Queries: 10, Cached: 3, Blocked: 4, Filtered: 5,
+			}))
+			Expect(resp200.ByResponseType).Should(HaveKeyWithValue("BLOCKED", 1))
+			Expect(resp200.TopDomains).Should(HaveLen(1))
+		})
+
+		It("returns 503 when disabled", func() {
+			statsMock.On("StatsEnabled").Return(false)
+
+			resp, err := sut.GetStats(ctx, GetStatsRequestObject{})
+			Expect(err).Should(Succeed())
+
+			_, ok := resp.(GetStats503TextResponse)
+			Expect(ok).Should(BeTrue())
+		})
+	})
+
+	Describe("DNS records API", func() {
+		It("lists records", func() {
+			ttl := 60
+			records := []ApiDNSRecord{
+				{Domain: "example.com", Type: "A", Value: "192.0.2.1", Ttl: &ttl},
+			}
+			customDNSMock.On("GetDNSRecords").Return(records)
+
+			resp, err := sut.GetDnsRecords(ctx, GetDnsRecordsRequestObject{})
+			Expect(err).Should(Succeed())
+
+			resp200, ok := resp.(GetDnsRecords200JSONResponse)
+			Expect(ok).Should(BeTrue())
+			Expect(resp200.Records).Should(HaveValue(Equal(records)))
+		})
+
+		It("adds a record", func() {
+			ttl := 120
+			customDNSMock.On("AddDNSRecord", "example.com", "A", "192.0.2.1", uint32(ttl)).Return(nil)
+
+			resp, err := sut.AddDnsRecord(ctx, AddDnsRecordRequestObject{
+				Body: &ApiDNSRecordRequest{
+					Domain: "example.com", Type: "A", Value: "192.0.2.1", Ttl: &ttl,
+				},
+			})
+			Expect(err).Should(Succeed())
+			Expect(resp).Should(Equal(AddDnsRecord200Response{}))
+		})
+
+		It("returns 400 for an invalid record", func() {
+			customDNSMock.On("AddDNSRecord", "example.com", "A", "nope", uint32(0)).
+				Return(errors.New("invalid A record value: nope"))
+
+			resp, err := sut.AddDnsRecord(ctx, AddDnsRecordRequestObject{
+				Body: &ApiDNSRecordRequest{Domain: "example.com", Type: "A", Value: "nope"},
+			})
+			Expect(err).Should(Succeed())
+			Expect(resp).Should(Equal(AddDnsRecord400TextResponse("invalid A record value: nope")))
+		})
+
+		It("returns 400 for a missing body or domain", func() {
+			resp, err := sut.AddDnsRecord(ctx, AddDnsRecordRequestObject{})
+			Expect(err).Should(Succeed())
+			Expect(resp).Should(Equal(AddDnsRecord400TextResponse("request body is required")))
+
+			resp, err = sut.AddDnsRecord(ctx, AddDnsRecordRequestObject{
+				Body: &ApiDNSRecordRequest{Type: "A", Value: "192.0.2.1"},
+			})
+			Expect(err).Should(Succeed())
+			Expect(resp).Should(Equal(AddDnsRecord400TextResponse("domain is required")))
+		})
+
+		It("updates a record", func() {
+			customDNSMock.On("UpdateDNSRecord", "example.com", []ApiDNSRecord{
+				{Type: "A", Value: "192.0.2.2"},
+			}).Return(nil)
+
+			resp, err := sut.UpdateDnsRecord(ctx, UpdateDnsRecordRequestObject{
+				Domain: "example.com",
+				Body:   &ApiDNSRecordRequest{Domain: "example.com", Type: "A", Value: "192.0.2.2"},
+			})
+			Expect(err).Should(Succeed())
+			Expect(resp).Should(Equal(UpdateDnsRecord200Response{}))
+		})
+
+		It("returns 400 for a missing body or invalid value on update", func() {
+			resp, err := sut.UpdateDnsRecord(ctx, UpdateDnsRecordRequestObject{Domain: "example.com"})
+			Expect(err).Should(Succeed())
+			Expect(resp).Should(Equal(UpdateDnsRecord400TextResponse("request body is required")))
+
+			customDNSMock.On("UpdateDNSRecord", "example.com", mock.Anything).Return(errors.New("failed"))
+
+			resp, err = sut.UpdateDnsRecord(ctx, UpdateDnsRecordRequestObject{
+				Domain: "example.com",
+				Body:   &ApiDNSRecordRequest{Domain: "example.com", Type: "A", Value: "nope"},
+			})
+			Expect(err).Should(Succeed())
+			Expect(resp).Should(Equal(UpdateDnsRecord400TextResponse("failed")))
+		})
+
+		It("deletes a record", func() {
+			customDNSMock.On("DeleteDNSRecord", "example.com").Return(nil)
+
+			resp, err := sut.DeleteDnsRecord(ctx, DeleteDnsRecordRequestObject{Domain: "example.com"})
+			Expect(err).Should(Succeed())
+			Expect(resp).Should(Equal(DeleteDnsRecord200Response{}))
+		})
+
+		It("returns 404 when deleting an unknown domain", func() {
+			customDNSMock.On("DeleteDNSRecord", "missing.example").
+				Return(errors.New("domain not found: missing.example"))
+
+			resp, err := sut.DeleteDnsRecord(ctx, DeleteDnsRecordRequestObject{Domain: "missing.example"})
+			Expect(err).Should(Succeed())
+			Expect(resp).Should(Equal(DeleteDnsRecord404TextResponse("domain not found: missing.example")))
+		})
+
+		When("custom DNS is not available", func() {
+			BeforeEach(func() {
+				sut = NewOpenAPIInterfaceImpl(
+					blockingControlMock, querierMock, listRefreshMock, cacheControlMock, nil, statsMock,
+				)
+			})
+
+			It("degrades without panicking", func() {
+				resp, err := sut.GetDnsRecords(ctx, GetDnsRecordsRequestObject{})
+				Expect(err).Should(Succeed())
+				Expect(resp).Should(Equal(GetDnsRecords500TextResponse("custom DNS is not enabled")))
+
+				resp2, err := sut.AddDnsRecord(ctx, AddDnsRecordRequestObject{
+					Body: &ApiDNSRecordRequest{Domain: "example.com", Type: "A", Value: "192.0.2.1"},
+				})
+				Expect(err).Should(Succeed())
+				Expect(resp2).Should(Equal(AddDnsRecord400TextResponse("custom DNS is not enabled")))
+
+				resp3, err := sut.UpdateDnsRecord(ctx, UpdateDnsRecordRequestObject{
+					Domain: "example.com",
+					Body:   &ApiDNSRecordRequest{Domain: "example.com", Type: "A", Value: "192.0.2.1"},
+				})
+				Expect(err).Should(Succeed())
+				Expect(resp3).Should(Equal(UpdateDnsRecord400TextResponse("custom DNS is not enabled")))
+
+				resp4, err := sut.DeleteDnsRecord(ctx, DeleteDnsRecordRequestObject{Domain: "example.com"})
+				Expect(err).Should(Succeed())
+				Expect(resp4).Should(Equal(DeleteDnsRecord404TextResponse("custom DNS is not enabled")))
 			})
 		})
 	})

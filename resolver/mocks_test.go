@@ -17,6 +17,7 @@ import (
 	"github.com/0xERR0R/blocky/model"
 
 	"github.com/miekg/dns"
+	"github.com/onsi/ginkgo/v2"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -130,10 +131,10 @@ ips:
 
 	var bCfg config.BootstrapDNS
 	err := yaml.UnmarshalStrict([]byte(cfgTxt), &bCfg)
-	util.FatalOnError("test bootstrap config is broken, did you change the struct?", err)
+	panicOnError("test bootstrap config is broken, did you change the struct?", err)
 
 	b, err := NewBootstrap(ctx, &config.Config{BootstrapDNS: bCfg})
-	util.FatalOnError("can't create bootstrap", err)
+	panicOnError("can't create bootstrap", err)
 
 	b.resolver = bootstrapUpstream
 
@@ -153,18 +154,17 @@ func newTestDOHUpstream(fn func(request *dns.Msg) (response *dns.Msg),
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 
-		util.FatalOnError("can't read request: ", err)
+		panicOnError("can't read request: ", err)
 
 		msg := new(dns.Msg)
 		err = msg.Unpack(body)
-		util.FatalOnError("can't deserialize message: ", err)
+		panicOnError("can't deserialize message: ", err)
 
-		response := fn(msg)
-		response.SetReply(msg)
+		response := mockReply(msg, fn(msg))
 
 		b, err := response.Pack()
 
-		util.FatalOnError("can't serialize message: ", err)
+		panicOnError("can't serialize message: ", err)
 
 		w.Header().Set("Content-Type", "application/dns-message")
 
@@ -176,12 +176,38 @@ func newTestDOHUpstream(fn func(request *dns.Msg) (response *dns.Msg),
 
 		_, err = w.Write(b)
 
-		util.FatalOnError("can't write response: ", err)
+		panicOnError("can't write response: ", err)
 	}))
 
 	upstream, err := config.ParseUpstream(server.URL)
 
-	util.FatalOnError("can't resolve address: ", err)
+	panicOnError("can't resolve address: ", err)
+
+	return upstream
+}
+
+// newTestDOHUpstreamReplying creates a test DoH upstream that sends what reply returns as it
+// is, so that a reply can be one that does not fit its query
+func newTestDOHUpstreamReplying(reply func(request *dns.Msg) *dns.Msg) config.Upstream {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		panicOnError("can't read request: ", err)
+
+		msg := new(dns.Msg)
+		panicOnError("can't deserialize message: ", msg.Unpack(body))
+
+		b, err := reply(msg).Pack()
+		panicOnError("can't serialize message: ", err)
+
+		w.Header().Set("Content-Type", "application/dns-message")
+
+		_, err = w.Write(b)
+		panicOnError("can't write response: ", err)
+	}))
+	ginkgo.DeferCleanup(server.Close)
+
+	upstream, err := config.ParseUpstream(server.URL)
+	panicOnError("can't resolve address: ", err)
 
 	return upstream
 }
@@ -198,6 +224,16 @@ func (d *mockDialer) DialContext(ctx context.Context, network, addr string) (net
 	d.Called(ctx, network, addr)
 
 	return aMockConn, nil
+}
+
+// funcDialer is a dialer whose behaviour is defined by a function, so tests can
+// simulate per-address dial outcomes (e.g. one address family being unreachable).
+type funcDialer struct {
+	fn func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (d funcDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.fn(ctx, network, addr)
 }
 
 var aMockConn = &mockConn{}
@@ -234,4 +270,36 @@ func (c *mockConn) SetReadDeadline(time.Time) error {
 
 func (c *mockConn) SetWriteDeadline(time.Time) error {
 	panic("not implemented")
+}
+
+// newRecordingResolver returns a resolver that answers every query with the given
+// record, and a pointer to the question name it was last asked for. Use it to
+// assert which name a resolver hands down the chain.
+func newRecordingResolver(qType dns.Type, address string) (*mockResolver, *string) {
+	var seen string
+
+	m := &mockResolver{}
+	m.On("Resolve", mock.Anything).Return(&model.Response{Res: new(dns.Msg)}, nil)
+	m.ResolveFn = func(_ context.Context, req *model.Request) (*model.Response, error) {
+		seen = req.Req.Question[0].Name
+
+		resp, err := util.NewMsgWithAnswer(seen, 250, qType, address)
+		if err != nil {
+			return nil, err
+		}
+
+		return &model.Response{Res: resp, RType: model.ResponseTypeRESOLVED, Reason: "RESOLVED"}, nil
+	}
+
+	return m, &seen
+}
+
+// NewBrokenUDPUpstreamServer returns a started upstream that answers every query with
+// data the client cannot parse, so resolving via it always fails. Unlike starting a
+// server and closing it, the port stays bound, so the OS cannot hand it to someone else
+// and turn the "broken" upstream into a working one.
+func NewBrokenUDPUpstreamServer() config.Upstream {
+	return NewMockUDPUpstreamServer().
+		WithAnswerFn(func(*dns.Msg) *dns.Msg { return nil }).
+		Start()
 }

@@ -45,7 +45,7 @@ var _ = Describe("Integration tests", func() {
 				Expect(err).Should(Succeed())
 
 				// Create HTTP server with blocklist
-				_, err = createHTTPServerContainer(ctx, "httpserver", e2eNet, "blocklist.txt",
+				_, err = createHTTPServerContainer(ctx, e2eNet, "blocklist.txt",
 					"ads.example.com",
 					"tracker.analytics.com",
 					"*.malware.com",
@@ -328,7 +328,7 @@ var _ = Describe("Integration tests", func() {
 						state, err := blocky.State(ctx)
 						g.Expect(err).NotTo(HaveOccurred())
 
-						return state.Health.Status
+						return string(state.Health.Status)
 					}, "2m", "1s").Should(Equal("healthy"))
 				})
 
