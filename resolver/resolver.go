@@ -17,6 +17,15 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+const (
+	logFieldDomain   = "domain"
+	logFieldAnswer   = "answer"
+	logFieldUpstream = "upstream"
+	logFieldProtocol = "protocol"
+	localhostName    = "localhost"
+	loopbackIPv4Str  = "127.0.0.1"
+)
+
 func newRequest(question string, rType dns.Type) *model.Request {
 	return &model.Request{
 		Req:      util.NewMsgWithQuestion(question, rType),
@@ -55,6 +64,19 @@ func newRequestWithClientID(question string, rType dns.Type, ip, requestClientID
 		RequestTS:       time.Time{},
 		Protocol:        model.RequestProtocolUDP,
 	}
+}
+
+// requestFor returns the request that a resolver makes on behalf of the client of request,
+// for another question: the client's query with that question, with its flags and its OPT
+// record, for the same client. request itself is not changed.
+func requestFor(request *model.Request, question dns.Question) *model.Request {
+	query := request.Req.Copy()
+	query.Question = []dns.Question{question}
+
+	onBehalf := *request
+	onBehalf.Req = query
+
+	return &onBehalf
 }
 
 // Resolver generic interface for all resolvers
@@ -103,6 +125,12 @@ type NamedResolver interface {
 	Name() string
 }
 
+// Shutdowner is implemented by resolvers, and query log writers, that hold work in
+// memory: Shutdown finishes it, giving up when ctx is done.
+type Shutdowner interface {
+	Shutdown(ctx context.Context) error
+}
+
 // Chain creates a chain of resolvers
 func Chain(resolvers ...Resolver) ChainedResolver {
 	for i, res := range resolvers {
@@ -113,6 +141,7 @@ func Chain(resolvers ...Resolver) ChainedResolver {
 		}
 	}
 
+	//nolint:forcetypeassert // all resolvers in a chain implement ChainedResolver by construction
 	return resolvers[0].(ChainedResolver)
 }
 
@@ -175,10 +204,15 @@ func LogResolverConfig(res Resolver, logger *logrus.Entry) {
 // Should be embedded in a Resolver to auto-implement `Resolver.Type`.
 type typed struct {
 	typeName string
+
+	// logFields gives the resolver's loggers its type as prefix. Each resolver sets its
+	// own prefix, so the prefixes of the resolvers before it in the chain don't add up.
+	// Built once: every request adds the same fields to its context.
+	logFields logrus.Fields
 }
 
 func withType(t string) typed {
-	return typed{typeName: t}
+	return typed{typeName: t, logFields: log.PrefixFields(t)}
 }
 
 // Type implements `Resolver`.
@@ -192,21 +226,50 @@ func (t *typed) String() string {
 }
 
 func (t *typed) log(ctx context.Context) (context.Context, *logrus.Entry) {
-	return t.logWith(ctx, func(logger *logrus.Entry) *logrus.Entry { return logger })
+	ctx = log.CtxWithFields(ctx, t.logFields)
+
+	return ctx, log.FromCtx(ctx)
 }
 
 func (t *typed) logWithFields(ctx context.Context, fields logrus.Fields) (context.Context, *logrus.Entry) {
-	return t.logWith(ctx, func(logger *logrus.Entry) *logrus.Entry {
-		return logger.WithFields(fields)
-	})
+	ctx = log.CtxWithFields(log.CtxWithFields(ctx, t.logFields), fields)
+
+	return ctx, log.FromCtx(ctx)
 }
 
-func (t *typed) logWith(ctx context.Context, wrap func(*logrus.Entry) *logrus.Entry) (context.Context, *logrus.Entry) {
-	return log.WrapCtx(ctx, func(logger *logrus.Entry) *logrus.Entry {
-		logger = log.WithPrefix(logger, t.Type())
+// isDebugEnabled reports whether logger would emit at Debug level. Use it to guard
+// construction of expensive Debug-only log fields on the hot path, since Go evaluates
+// log-call arguments before logrus checks the level.
+func isDebugEnabled(logger *logrus.Entry) bool {
+	return logger.Logger.IsLevelEnabled(logrus.DebugLevel)
+}
 
-		return wrap(logger)
-	})
+// isTraceEnabled is isDebugEnabled for the Trace level.
+func isTraceEnabled(logger *logrus.Entry) bool {
+	return logger.Logger.IsLevelEnabled(logrus.TraceLevel)
+}
+
+// withDebugField returns logger with the field if it emits at Debug level, and logger
+// itself otherwise. Use it on the hot path for a field only Debug lines are logged with:
+// adding a field copies the logger. The value is query data, so it is obfuscated when
+// log privacy is enabled.
+func withDebugField(logger *logrus.Entry, name, value string) *logrus.Entry {
+	if isDebugEnabled(logger) {
+		return logger.WithField(name, util.Obfuscate(value))
+	}
+
+	return logger
+}
+
+// logReason returns the response reason to write to logs. With log privacy enabled it
+// prefers the low-cardinality reasonLabel: a blocked response's reason names the matched
+// rule, which for exact-match lists is the queried domain.
+func logReason(reason, reasonLabel string) string {
+	if reasonLabel != "" && util.LogPrivacy.Load() {
+		return reasonLabel
+	}
+
+	return reason
 }
 
 // Should be embedded in a Resolver to auto-implement `config.Configurable`.

@@ -191,7 +191,7 @@ Response:
 ```json
 {
   "records": [
-    {"domain": "myserver.local.", "type": "A", "value": "192.168.1.100", "ttl": 3600}
+    {"domain": "myserver.local", "type": "A", "value": "192.168.1.100", "ttl": 3600}
   ]
 }
 ```
@@ -211,7 +211,7 @@ Supported record types: `A`, `AAAA`, `TXT`, `CNAME`, `SRV`, `PTR`
 curl -X PUT "http://localhost:4000/api/dns/records/myserver.local" \
   -H "Content-Type: application/json" \
   -H "X-API-Key: your-secret-api-key-here" \
-  -d '{"type":"A","value":"192.168.1.200","ttl":7200}'
+  -d '{"domain":"myserver.local","type":"A","value":"192.168.1.200","ttl":7200}'
 ```
 
 #### Delete All Records for a Domain
@@ -230,6 +230,9 @@ curl -X DELETE "http://localhost:4000/api/dns/records/myserver.local" \
 | POST | `/api/lists/refresh` | Refresh allow/denylists |
 | POST | `/api/cache/flush` | Clear DNS cache |
 | POST | `/api/query` | Perform DNS query |
+| GET | `/api/stats` | In-memory DNS statistics (when `statistics.enable` is set) |
+
+The complete OpenAPI definition is served at `/docs/openapi.yaml`.
 
 ---
 
@@ -274,6 +277,8 @@ records:
       value: "my text record"
       ttl: 3600
 ```
+
+Records are loaded at startup and written back on every change. Files written by earlier versions of this feature still load.
 
 
 ---

@@ -2,16 +2,19 @@ package stringcache
 
 import (
 	"regexp"
-	"sort"
 	"strings"
 
+	"github.com/sirupsen/logrus"
+
 	"github.com/0xERR0R/blocky/log"
-	"github.com/0xERR0R/blocky/trie"
+	"github.com/0xERR0R/blocky/util"
 )
 
 type stringCache interface {
 	elementCount() int
-	contains(searchString string) bool
+	// findMatch reports whether the cache matches searchString and, if so,
+	// returns the rule that matched. rule is empty when ok is false.
+	findMatch(searchString string) (rule string, ok bool)
 }
 
 type cacheFactory interface {
@@ -20,138 +23,100 @@ type cacheFactory interface {
 	count() int
 }
 
-type stringMap map[int]string
-
-func normalizeEntry(entry string) string {
-	return strings.ToLower(entry)
+// logMatch runs on every hit, so it skips the logrus entry and argument
+// allocations unless debug logging is on.
+func logMatch(prefix, kind, rule, searchString string) {
+	if log.Log().IsLevelEnabled(logrus.DebugLevel) {
+		log.PrefixedLog(prefix).Debugf("%s '%s' matched with '%s'",
+			kind, util.Obfuscate(rule), util.Obfuscate(searchString))
+	}
 }
 
-func (cache stringMap) elementCount() int {
-	count := 0
-
-	for k, v := range cache {
-		count += len(v) / k
-	}
-
-	return count
+// hashCache matches exact, case-insensitive strings. It stores only their
+// hashes; the matched rule is the lowercased search string.
+type hashCache struct {
+	seed uint64
+	set  hashSet
 }
 
-func (cache stringMap) contains(searchString string) bool {
-	normalized := normalizeEntry(searchString)
-	searchLen := len(normalized)
+func (c hashCache) elementCount() int {
+	return c.set.len()
+}
 
-	if searchLen == 0 {
-		return false
+func (c hashCache) findMatch(searchString string) (string, bool) {
+	if searchString == "" || !c.set.contains(hashFold(c.seed, searchString)) {
+		return "", false
 	}
 
-	searchBucketLen := len(cache[searchLen]) / searchLen
-	idx := sort.Search(searchBucketLen, func(i int) bool {
-		return cache[searchLen][i*searchLen:i*searchLen+searchLen] >= normalized
-	})
+	rule := strings.ToLower(searchString)
+	logMatch("string_map", "block rule", rule, searchString)
 
-	if idx < searchBucketLen {
-		blockRule := cache[searchLen][idx*searchLen : idx*searchLen+searchLen]
-		if blockRule == normalized {
-			log.PrefixedLog("string_map").Debugf("block rule '%s' matched with '%s'", blockRule, searchString)
-
-			return true
-		}
-	}
-
-	return false
+	return rule, true
 }
 
 type stringCacheFactory struct {
-	// temporary map which holds sorted slice of strings grouped by string length
-	tmp map[int][]string
-	cnt int
+	entries  hashedEntries
+	accepted int
 }
 
 func newStringCacheFactory() cacheFactory {
-	return &stringCacheFactory{
-		tmp: make(map[int][]string),
-	}
+	return &stringCacheFactory{entries: newHashedEntries()}
 }
 
-func (s *stringCacheFactory) getBucket(length int) []string {
-	if s.tmp[length] == nil {
-		s.tmp[length] = make([]string, 0)
-	}
-
-	return s.tmp[length]
+// count returns the number of accepted entries, including duplicates.
+func (f *stringCacheFactory) count() int {
+	return f.accepted
 }
 
-func (s *stringCacheFactory) count() int {
-	return s.cnt
-}
-
-func (s *stringCacheFactory) insertString(entry string) {
-	normalized := normalizeEntry(entry)
-	entryLen := len(normalized)
-	bucket := s.getBucket(entryLen)
-	ix := sort.SearchStrings(bucket, normalized)
-
-	if ix >= len(bucket) || bucket[ix] != normalized {
-		// extend internal bucket
-		bucket = append(s.getBucket(entryLen), "")
-
-		// move elements to make place for the insertion
-		copy(bucket[ix+1:], bucket[ix:])
-
-		// insert string at the calculated position
-		bucket[ix] = normalized
-		s.tmp[entryLen] = bucket
-	}
-}
-
-func (s *stringCacheFactory) addEntry(entry string) bool {
+func (f *stringCacheFactory) addEntry(entry string) bool {
 	if len(entry) == 0 {
 		return true // invalid but handled
 	}
 
-	s.cnt++
-	s.insertString(entry)
+	f.entries.add(hashFold(f.entries.seed, entry))
+	f.accepted++
 
 	return true
 }
 
-func (s *stringCacheFactory) create() stringCache {
-	if len(s.tmp) == 0 {
+func (f *stringCacheFactory) create() stringCache {
+	if f.accepted == 0 {
 		return nil
 	}
 
-	cache := make(stringMap, len(s.tmp))
-	for k, v := range s.tmp {
-		cache[k] = strings.Join(v, "")
-	}
-
-	return cache
+	return hashCache{seed: f.entries.seed, set: f.entries.build()}
 }
 
 type regexCache []*regexp.Regexp
 
-func (cache regexCache) elementCount() int {
-	return len(cache)
+func (c regexCache) elementCount() int {
+	return len(c)
 }
 
-func (cache regexCache) contains(searchString string) bool {
-	for _, regex := range cache {
+func (c regexCache) findMatch(searchString string) (string, bool) {
+	for _, regex := range c {
 		if regex.MatchString(searchString) {
-			log.PrefixedLog("regex_cache").Debugf("regex '%s' matched with '%s'", regex, searchString)
+			logMatch("regex_cache", "regex", regex.String(), searchString)
 
-			return true
+			// re-wrap in the '/.../' delimiters that addEntry strips on insertion
+			// so the reported rule matches the entry as configured by the user.
+			return "/" + regex.String() + "/", true
 		}
 	}
 
-	return false
+	return "", false
 }
 
 type regexCacheFactory struct {
 	cache regexCache
 }
 
-func (r *regexCacheFactory) addEntry(entry string) bool {
-	if !strings.HasPrefix(entry, "/") || !strings.HasSuffix(entry, "/") {
+func (f *regexCacheFactory) addEntry(entry string) bool {
+	// A regex entry is delimited by a leading and a trailing slash (/regex/), so
+	// it needs at least those two characters. Without the length guard a lone
+	// "/" satisfies both HasPrefix and HasSuffix and then panics below, where the
+	// delimiters are stripped (entry[1:len-1] would be "/"[1:0]).
+	if len(entry) < 2 || !strings.HasPrefix(entry, "/") || !strings.HasSuffix(entry, "/") {
 		return false
 	}
 
@@ -165,91 +130,25 @@ func (r *regexCacheFactory) addEntry(entry string) bool {
 		return true // invalid but handled
 	}
 
-	r.cache = append(r.cache, compile)
+	f.cache = append(f.cache, compile)
 
 	return true
 }
 
-func (r *regexCacheFactory) count() int {
-	return len(r.cache)
+func (f *regexCacheFactory) count() int {
+	return len(f.cache)
 }
 
-func (r *regexCacheFactory) create() stringCache {
-	if len(r.cache) == 0 {
+func (f *regexCacheFactory) create() stringCache {
+	if len(f.cache) == 0 {
 		return nil
 	}
 
-	return r.cache
+	return f.cache
 }
 
 func newRegexCacheFactory() cacheFactory {
 	return &regexCacheFactory{
 		cache: make(regexCache, 0),
 	}
-}
-
-type wildcardCache struct {
-	trie trie.Trie
-	cnt  int
-}
-
-func (cache wildcardCache) elementCount() int {
-	return cache.cnt
-}
-
-func (cache wildcardCache) contains(domain string) bool {
-	return cache.trie.HasParentOf(domain)
-}
-
-type wildcardCacheFactory struct {
-	trie *trie.Trie
-	cnt  int
-}
-
-func newWildcardCacheFactory() cacheFactory {
-	return &wildcardCacheFactory{
-		trie: trie.NewTrie(trie.SplitTLD),
-	}
-}
-
-func (r *wildcardCacheFactory) addEntry(entry string) bool {
-	globCount := strings.Count(entry, "*")
-	if globCount == 0 {
-		return false
-	}
-
-	if !strings.HasPrefix(entry, "*.") || globCount > 1 {
-		log.Log().Warnf("unsupported wildcard '%s': must start with '*.' and contain no other '*'", entry)
-
-		return true // invalid but handled
-	}
-
-	entry = normalizeWildcard(entry)
-
-	r.trie.Insert(entry)
-
-	r.cnt++
-
-	return true
-}
-
-func (r *wildcardCacheFactory) count() int {
-	return r.cnt
-}
-
-func (r *wildcardCacheFactory) create() stringCache {
-	if r.cnt == 0 {
-		return nil
-	}
-
-	return wildcardCache{*r.trie, r.cnt}
-}
-
-func normalizeWildcard(domain string) string {
-	domain = normalizeEntry(domain)
-	domain = strings.TrimLeft(domain, "*")
-	domain = strings.Trim(domain, ".")
-	domain = strings.ToLower(domain)
-
-	return domain
 }

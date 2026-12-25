@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"sort"
@@ -10,8 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/exp/maps"
 
 	"github.com/hashicorp/go-multierror"
 
@@ -24,7 +23,6 @@ import (
 	"github.com/0xERR0R/blocky/lists"
 	"github.com/0xERR0R/blocky/log"
 	"github.com/0xERR0R/blocky/model"
-	"github.com/0xERR0R/blocky/redis"
 	"github.com/0xERR0R/blocky/util"
 
 	"github.com/miekg/dns"
@@ -46,6 +44,8 @@ func createBlockHandler(cfg config.Blocking) (blockHandler, error) {
 		return zeroIPBlockHandler{
 			BlockTimeSec: blockTime,
 		}, nil
+	case "refused":
+		return refusedBlockHandler{}, nil
 	default:
 		// Try parsing as IP address(es)
 		var ips []net.IP
@@ -66,16 +66,23 @@ func createBlockHandler(cfg config.Blocking) (blockHandler, error) {
 			}, nil
 		}
 
-		return nil,
-			fmt.Errorf("unknown blockType '%s', please use one of: ZeroIP, NxDomain or specify destination IP address(es)",
-				cfgBlockType)
+		return nil, fmt.Errorf(
+			"unknown blockType '%s', please use one of: ZeroIP, NxDomain, Refused "+
+				"or specify destination IP address(es)",
+			cfgBlockType)
 	}
 }
 
 type status struct {
 	// true: blocking of all groups is enabled
-	// false: blocking is disabled. Either all groups or only particular
-	enabled        bool
+	// false: blocking is disabled, either for all groups or only for the
+	// particular groups listed in disabledGroups
+	enabled bool
+	// disabledGroups must only ever be reassigned wholesale, never mutated in
+	// place (no in-place append, no element writes): groupsToCheckForClient
+	// snapshots the slice header under a brief read lock and then reads the
+	// backing array after releasing the lock, so any in-place mutation would be
+	// an unsynchronized write racing that lock-free read.
 	disabledGroups []string
 	enableTimer    *time.Timer
 	disableEnd     time.Time
@@ -93,21 +100,43 @@ type BlockingResolver struct {
 	blockHandler        blockHandler
 	allowlistOnlyGroups map[string]bool
 	status              *status
-	clientGroupsBlock   map[string][]string
-	redisClient         *redis.Client
+	clientGroups        clientGroupsIndex
 	fqdnIPCache         cache.ExpiringCache[[]net.IP]
 }
 
-func clientGroupsBlock(cfg config.Blocking) map[string][]string {
-	cgb := make(map[string][]string, len(cfg.ClientGroupsBlock))
+// scheduledGroup pairs a list group name with optional schedules.
+// If schedules has entries, at least one must be active (OR logic).
+// If hasScheduleMapping is true but schedules is empty (unresolved names),
+// the group is treated as inactive to avoid silent always-active fallback.
+type scheduledGroup struct {
+	group              string
+	schedules          []*config.Schedule
+	hasScheduleMapping bool
+}
+
+func clientGroupsBlock(cfg config.Blocking) map[string][]scheduledGroup {
+	// Pre-resolve list schedules
+	listScheds := make(map[string][]*config.Schedule, len(cfg.ListSchedules))
+
+	for listName, schedNames := range cfg.ListSchedules {
+		for _, schedName := range schedNames {
+			if sched, ok := cfg.Schedules[schedName]; ok {
+				sched.Compile()
+				listScheds[listName] = append(listScheds[listName], &sched)
+			} else {
+				log.Log().Warnf("listSchedules '%s' references unknown schedule '%s', skipping", listName, schedName)
+			}
+		}
+	}
+
+	cgb := make(map[string][]scheduledGroup, len(cfg.ClientGroupsBlock))
 
 	for identifier, cfgGroups := range cfg.ClientGroupsBlock {
 		for ipart := range strings.SplitSeq(strings.ToLower(identifier), ",") {
-			existingGroups, found := cgb[ipart]
-			if found {
-				cgb[ipart] = append(existingGroups, cfgGroups...)
-			} else {
-				cgb[ipart] = cfgGroups
+			for _, g := range cfgGroups {
+				_, hasMapped := cfg.ListSchedules[g]
+				sg := scheduledGroup{group: g, schedules: listScheds[g], hasScheduleMapping: hasMapped}
+				cgb[ipart] = append(cgb[ipart], sg)
 			}
 		}
 	}
@@ -115,10 +144,17 @@ func clientGroupsBlock(cfg config.Blocking) map[string][]string {
 	return cgb
 }
 
+// clientGroupsIndex is the client index of clientGroupsBlock; its FQDN
+// identifiers are resolved via the fqdnIPCache at query time.
+type clientGroupsIndex = clientIndex[[]scheduledGroup]
+
+func newClientGroupsIndex(cfg config.Blocking) clientGroupsIndex {
+	return newClientIndex(clientGroupsBlock(cfg))
+}
+
 // NewBlockingResolver returns a new configured instance of the resolver
 func NewBlockingResolver(ctx context.Context,
 	cfg config.Blocking,
-	redis *redis.Client,
 	bootstrap *Bootstrap,
 ) (r *BlockingResolver, err error) {
 	blockHandler, err := createBlockHandler(cfg)
@@ -151,53 +187,64 @@ func NewBlockingResolver(ctx context.Context,
 			enabled:     true,
 			enableTimer: time.NewTimer(0),
 		},
-		clientGroupsBlock: clientGroupsBlock(cfg),
-		redisClient:       redis,
+		clientGroups: newClientGroupsIndex(cfg),
 	}
 
 	res.fqdnIPCache = expirationcache.NewCacheWithOnExpired[[]net.IP](ctx, expirationcache.Options{
 		CleanupInterval: defaultBlockingCleanUpInterval,
+		Shards:          cache.ShardCount(),
 	}, func(ctx context.Context, key string) (val *[]net.IP, ttl time.Duration) {
 		return res.queryForFQIdentifierIPs(ctx, key)
 	})
 
-	if res.redisClient != nil {
-		go res.redisSubscriber(ctx)
-	}
-
-	err = evt.Bus().SubscribeOnce(evt.ApplicationStarted, func(_ ...string) {
-		go res.initFQDNIPCache(ctx)
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to subscribe to ApplicationStarted event: %w", err)
+	if err := res.subscribeEvents(ctx); err != nil {
+		return nil, err
 	}
 
 	return res, nil
 }
 
-func (r *BlockingResolver) redisSubscriber(ctx context.Context) {
-	ctx, logger := r.log(ctx)
+func (r *BlockingResolver) subscribeEvents(ctx context.Context) error {
+	err := evt.Bus().SubscribeOnce(evt.ApplicationStarted, func(_ ...string) {
+		// Run off the publish path: the event bus holds a global lock while
+		// invoking handlers, so publishing from within a handler would deadlock.
+		go func() {
+			// Re-emit the current list counts now that the whole resolver chain is
+			// wired: the counts published while lists loaded during construction were
+			// missed by subscribers built after this resolver (e.g. the stats resolver).
+			r.denylistMatcher.PublishGroupCounts()
+			r.allowlistMatcher.PublishGroupCounts()
 
-	for {
-		select {
-		case em := <-r.redisClient.EnabledChannel:
-			if em != nil {
-				logger.Debug("Received state from redis: ", em)
+			r.initFQDNIPCache(ctx)
+		}()
+	})
+	if err != nil {
+		return fmt.Errorf("failed to subscribe to ApplicationStarted event: %w", err)
+	}
 
-				if em.State {
-					r.internalEnableBlocking()
-				} else {
-					err := r.internalDisableBlocking(ctx, em.Duration, em.Groups)
-					if err != nil {
-						logger.Warn("Blocking couldn't be disabled:", err)
-					}
+	remoteHandler := func(state evt.BlockingState) {
+		go func() {
+			if state.Enabled {
+				r.internalEnableBlocking()
+			} else {
+				if disableErr := r.internalDisableBlocking(ctx, state.Duration, state.Groups); disableErr != nil {
+					log.PrefixedLog("blocking").Warn("blocking couldn't be disabled: ", disableErr)
 				}
 			}
-
-		case <-ctx.Done():
-			return
-		}
+		}()
 	}
+
+	err = evt.Bus().Subscribe(evt.BlockingStateChangedRemote, remoteHandler)
+	if err != nil {
+		return fmt.Errorf("failed to subscribe to %s: %w", evt.BlockingStateChangedRemote, err)
+	}
+
+	go func() {
+		<-ctx.Done()
+		_ = evt.Bus().Unsubscribe(evt.BlockingStateChangedRemote, remoteHandler)
+	}()
+
+	return nil
 }
 
 // RefreshLists triggers the refresh of all allow/denylists in the cache
@@ -215,7 +262,7 @@ func (r *BlockingResolver) RefreshLists(ctx context.Context) error {
 }
 
 func (r *BlockingResolver) retrieveAllBlockingGroups() []string {
-	result := maps.Keys(r.cfg.Denylists)
+	result := slices.Collect(maps.Keys(r.cfg.Denylists))
 
 	result = append(result, "default")
 	slices.Sort(result)
@@ -226,10 +273,7 @@ func (r *BlockingResolver) retrieveAllBlockingGroups() []string {
 // EnableBlocking enables the blocking against the denylists
 func (r *BlockingResolver) EnableBlocking(ctx context.Context) {
 	r.internalEnableBlocking()
-
-	if r.redisClient != nil {
-		r.redisClient.PublishEnabled(ctx, &redis.EnabledMessage{State: true})
-	}
+	evt.Bus().Publish(evt.BlockingStateChanged, evt.BlockingState{Enabled: true})
 }
 
 func (r *BlockingResolver) internalEnableBlocking() {
@@ -246,9 +290,9 @@ func (r *BlockingResolver) internalEnableBlocking() {
 // DisableBlocking deactivates the blocking for a particular duration (or forever if 0).
 func (r *BlockingResolver) DisableBlocking(ctx context.Context, duration time.Duration, disableGroups []string) error {
 	err := r.internalDisableBlocking(ctx, duration, disableGroups)
-	if err == nil && r.redisClient != nil {
-		r.redisClient.PublishEnabled(ctx, &redis.EnabledMessage{
-			State:    false,
+	if err == nil {
+		evt.Bus().Publish(evt.BlockingStateChanged, evt.BlockingState{
+			Enabled:  false,
 			Duration: duration,
 			Groups:   disableGroups,
 		})
@@ -263,7 +307,6 @@ func (r *BlockingResolver) internalDisableBlocking(ctx context.Context, duration
 	s := r.status
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	s.enableTimer.Stop()
 
 	allBlockingGroups := r.retrieveAllBlockingGroups()
 
@@ -277,9 +320,15 @@ func (r *BlockingResolver) internalDisableBlocking(ctx context.Context, duration
 			}
 		}
 
-		s.disabledGroups = disableGroups
+		// Clone so status owns the backing array: the caller keeps a reference to
+		// disableGroups, and groupsToCheckForClient reads s.disabledGroups
+		// lock-free, so an external in-place mutation must not be able to race it.
+		s.disabledGroups = slices.Clone(disableGroups)
 	}
 
+	// Stop the timer of an earlier disable only now: a request with an unknown
+	// group must leave that disable, and the timer that ends it, as they are.
+	s.enableTimer.Stop()
 	s.enabled = false
 	evt.Bus().Publish(evt.BlockingEnabledEvent, false)
 
@@ -312,8 +361,11 @@ func (r *BlockingResolver) BlockingStatus() api.BlockingStatus {
 	}
 
 	return api.BlockingStatus{
-		Enabled:         r.status.enabled,
-		DisabledGroups:  r.status.disabledGroups,
+		Enabled: r.status.enabled,
+		// Clone so callers cannot mutate status.disabledGroups in place: it is
+		// read lock-free in groupsToCheckForClient, so handing out the live slice
+		// would let an external write race that read.
+		DisabledGroups:  slices.Clone(r.status.disabledGroups),
 		AutoEnableInSec: int(autoEnableDuration.Seconds()),
 	}
 }
@@ -335,12 +387,13 @@ func determineAllowlistOnlyGroups(cfg *config.Blocking) (result map[string]bool)
 
 // sets answer and/or return code for DNS response, if request should be blocked
 func (r *BlockingResolver) handleBlocked(logger *logrus.Entry,
-	request *model.Request, question dns.Question, reason string,
+	request *model.Request, question dns.Question, reason, reasonLabel string,
 ) (*model.Response, error) {
 	modelResp := model.NewResponseWithReason(request, model.ResponseTypeBLOCKED, reason)
+	modelResp.ReasonLabel = reasonLabel
 	r.blockHandler.handleBlock(question, modelResp.Res)
 
-	logger.Debugf("blocking request '%s'", reason)
+	logger.Debugf("blocking request '%s'", logReason(reason, reasonLabel))
 
 	return modelResp, nil
 }
@@ -356,28 +409,19 @@ func (r *BlockingResolver) LogConfig(logger *logrus.Entry) {
 	log.WithIndent(logger, "  ", r.allowlistMatcher.LogConfig)
 }
 
-func (r *BlockingResolver) hasAllowlistOnlyAllowed(groupsToCheck []string) bool {
-	for _, group := range groupsToCheck {
-		if _, found := r.allowlistOnlyGroups[group]; found {
-			return true
-		}
-	}
-
-	return false
-}
-
-func (r *BlockingResolver) handleDenylist(ctx context.Context, groupsToCheck []string,
+func (r *BlockingResolver) handleDenylist(ctx context.Context, groupsToCheck []string, allowlistOnly bool,
 	request *model.Request, logger *logrus.Entry,
 ) (bool, *model.Response, error) {
-	logger.WithField("groupsToCheck", strings.Join(groupsToCheck, "; ")).Debug("checking groups for request")
-	allowlistOnlyAllowed := r.hasAllowlistOnlyAllowed(groupsToCheck)
+	if isDebugEnabled(logger) {
+		logger.WithField("groupsToCheck", strings.Join(groupsToCheck, "; ")).Debug("checking groups for request")
+	}
 
 	for _, question := range request.Req.Question {
 		domain := util.ExtractDomain(question)
-		logger := logger.WithField("domain", domain)
+		logger := withDebugField(logger, logFieldDomain, domain)
 
-		if groups := r.matches(groupsToCheck, r.allowlistMatcher, domain); len(groups) > 0 {
-			logger.WithField("groups", groups).Debugf("domain is allowlisted")
+		if matches := r.matches(groupsToCheck, r.allowlistMatcher, domain); len(matches) > 0 {
+			logger.WithField("matches", obfuscateMatches(matches)).Debug("domain is allowlisted")
 
 			resp, err := r.next.Resolve(ctx, request)
 			if err != nil {
@@ -387,8 +431,8 @@ func (r *BlockingResolver) handleDenylist(ctx context.Context, groupsToCheck []s
 			return true, resp, err
 		}
 
-		if allowlistOnlyAllowed {
-			resp, err := r.handleBlocked(logger, request, question, "BLOCKED (ALLOWLIST ONLY)")
+		if allowlistOnly {
+			resp, err := r.handleBlocked(logger, request, question, "BLOCKED (ALLOWLIST ONLY)", "")
 			if err != nil {
 				err = fmt.Errorf("failed to handle allowlist-only block for %s: %w", domain, err)
 			}
@@ -396,8 +440,9 @@ func (r *BlockingResolver) handleDenylist(ctx context.Context, groupsToCheck []s
 			return true, resp, err
 		}
 
-		if groups := r.matches(groupsToCheck, r.denylistMatcher, domain); len(groups) > 0 {
-			resp, err := r.handleBlocked(logger, request, question, fmt.Sprintf("BLOCKED (%s)", strings.Join(groups, ",")))
+		if matches := r.matches(groupsToCheck, r.denylistMatcher, domain); len(matches) > 0 {
+			resp, err := r.handleBlocked(logger, request, question,
+				formatBlockReason(matches, ""), formatBlockReasonLabel(matches, ""))
 
 			return true, resp, err
 		}
@@ -408,11 +453,18 @@ func (r *BlockingResolver) handleDenylist(ctx context.Context, groupsToCheck []s
 
 // Resolve checks the query against the denylist and delegates to next resolver if domain is not blocked
 func (r *BlockingResolver) Resolve(ctx context.Context, request *model.Request) (*model.Response, error) {
+	// When no client groups are configured there is nothing to block, so skip the
+	// per-request logger derivation and group resolution entirely (matches the
+	// disabled-path early-return in hosts_file/rebinding resolvers).
+	if !r.IsEnabled() {
+		return r.next.Resolve(ctx, request)
+	}
+
 	ctx, logger := r.log(ctx)
-	groupsToCheck := r.groupsToCheckForClient(request)
+	groupsToCheck, allowlistOnly := r.groupsToCheckForClient(request)
 
 	if len(groupsToCheck) > 0 {
-		handled, resp, err := r.handleDenylist(ctx, groupsToCheck, request, logger)
+		handled, resp, err := r.handleDenylist(ctx, groupsToCheck, allowlistOnly, request, logger)
 		if handled {
 			return resp, err
 		}
@@ -424,13 +476,13 @@ func (r *BlockingResolver) Resolve(ctx context.Context, request *model.Request) 
 		for _, rr := range respFromNext.Res.Answer {
 			entryToCheck, tName := extractEntryToCheckFromResponse(rr)
 			if len(entryToCheck) > 0 {
-				logger := logger.WithField("response_entry", entryToCheck)
+				logger := withDebugField(logger, "response_entry", entryToCheck)
 
-				if groups := r.matches(groupsToCheck, r.allowlistMatcher, entryToCheck); len(groups) > 0 {
-					logger.WithField("groups", groups).Debugf("%s is allowlisted", tName)
-				} else if groups := r.matches(groupsToCheck, r.denylistMatcher, entryToCheck); len(groups) > 0 {
-					return r.handleBlocked(logger, request, request.Req.Question[0], fmt.Sprintf("BLOCKED %s (%s)", tName,
-						strings.Join(groups, ",")))
+				if matches := r.matches(groupsToCheck, r.allowlistMatcher, entryToCheck); len(matches) > 0 {
+					logger.WithField("matches", obfuscateMatches(matches)).Debugf("%s is allowlisted", tName)
+				} else if matches := r.matches(groupsToCheck, r.denylistMatcher, entryToCheck); len(matches) > 0 {
+					return r.handleBlocked(logger, request, request.Req.Question[0],
+						formatBlockReason(matches, tName), formatBlockReasonLabel(matches, tName))
 				}
 			}
 		}
@@ -445,7 +497,8 @@ func extractEntryToCheckFromResponse(rr dns.RR) (entryToCheck, tName string) {
 		entryToCheck = v.A.String()
 		tName = "IP"
 	case *dns.AAAA:
-		entryToCheck = strings.ToLower(v.AAAA.String())
+		// net.IP.String already emits lower-case hex, so no ToLower is needed.
+		entryToCheck = v.AAAA.String()
 		tName = "IP"
 	case *dns.CNAME:
 		entryToCheck = util.ExtractDomainOnly(v.Target)
@@ -455,73 +508,194 @@ func extractEntryToCheckFromResponse(rr dns.RR) (entryToCheck, tName string) {
 	return entryToCheck, tName
 }
 
-func (r *BlockingResolver) isGroupDisabled(group string) bool {
+// groupsToCheckForClient returns the groups which should be checked for the client's
+// request, and whether those groups form an exclusive allowlist (block everything not
+// allowlisted).
+func (r *BlockingResolver) groupsToCheckForClient(request *model.Request) ([]string, bool) {
+	// Snapshot disabledGroups under a brief read lock, then release it before the
+	// (lock-free) group collection and filtering below. The field's invariant
+	// (reassigned wholesale, never mutated in place) is what keeps the captured
+	// slice a stable view without holding the lock across the loop. Do not
+	// re-acquire status.lock inside the loop: that recursive RLock deadlocks
+	// against a pending writer, which Go's RWMutex forbids.
 	r.status.lock.RLock()
-	defer r.status.lock.RUnlock()
+	disabledGroups := r.status.disabledGroups
+	r.status.lock.RUnlock()
 
-	return slices.Contains(r.status.disabledGroups, group)
-}
+	groups := r.collectGroupsForClient(request)
 
-// returns groups which should be checked for client's request
-func (r *BlockingResolver) groupsToCheckForClient(request *model.Request) []string {
-	r.status.lock.RLock()
-	defer r.status.lock.RUnlock()
+	if len(groups) == 0 {
+		// return default
+		groups = r.clientGroups.byID["default"]
+	}
 
-	var groups []string
-	// try client names
-	for _, cName := range request.ClientNames {
-		for blockGroup, groupsByName := range r.clientGroupsBlock {
-			if util.ClientNameMatchesGroupName(blockGroup, cName) {
-				groups = append(groups, groupsByName...)
-			}
+	// Exclusive mode is derived from the client's configured groups, not from the
+	// active ones filtered below: a client that also has a denylist group uses its
+	// allowlists as exceptions to that denylist, so deactivating the denylist group
+	// -- via a schedule or the disable API -- must not promote those exceptions into
+	// a whitelist that blocks everything else.
+	allowlistOnly := len(groups) > 0
+
+	for _, sg := range groups {
+		if !r.allowlistOnlyGroups[sg.group] {
+			allowlistOnly = false
+
+			break
 		}
 	}
 
-	// try IP
-	groupsByIP, found := r.clientGroupsBlock[request.ClientIP.String()]
+	// read the clock for the first group that has a schedule: most have none
+	var now time.Time
 
-	if found {
-		groups = append(groups, groupsByIP...)
+	var result []string
+
+	for _, sg := range groups {
+		if slices.Contains(disabledGroups, sg.group) {
+			continue
+		}
+
+		if sg.hasScheduleMapping && now.IsZero() {
+			now = time.Now()
+		}
+
+		// Skip groups whose schedule is not currently active.
+		// If hasScheduleMapping is set but no schedules resolved, treat as inactive
+		// to avoid a typo silently making a group always-active.
+		if sg.hasScheduleMapping && (len(sg.schedules) == 0 || !isAnyScheduleActive(sg.schedules, now)) {
+			continue
+		}
+
+		result = append(result, sg.group)
 	}
 
-	for clientIdentifier, groupsByCidr := range r.clientGroupsBlock {
-		// try CIDR
-		if util.CidrContainsIP(clientIdentifier, request.ClientIP) {
-			groups = append(groups, groupsByCidr...)
-		} else if isFQDN(clientIdentifier) && r.fqdnIPCache != nil {
-			ips, _ := r.fqdnIPCache.Get(clientIdentifier)
-			if ips != nil {
-				for _, ip := range *ips {
-					if ip.Equal(request.ClientIP) {
-						groups = append(groups, groupsByCidr...)
-					}
+	// formatBlockReason renders groups in a stable order; a 0/1-element result is
+	// already sorted, so only sort when there is something to order.
+	if len(result) > 1 {
+		sort.Strings(result)
+	}
+
+	return result, allowlistOnly
+}
+
+func isAnyScheduleActive(schedules []*config.Schedule, now time.Time) bool {
+	for _, s := range schedules {
+		if s.IsActive(now) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (r *BlockingResolver) collectGroupsForClient(request *model.Request) []scheduledGroup {
+	var groups []scheduledGroup
+
+	cg := r.clientGroups
+
+	// every client name, IP and CIDR match adds its groups
+	cg.forEachMatch(request.ClientNames, request.ClientIP, func(groupsForID []scheduledGroup) {
+		groups = append(groups, groupsForID...)
+	})
+
+	// try FQDN identifiers via their resolved IPs
+	if r.fqdnIPCache != nil {
+		for _, f := range cg.fqdns {
+			ips, _ := r.fqdnIPCache.Get(f.identifier)
+			if ips == nil {
+				continue
+			}
+
+			for _, ip := range *ips {
+				if ip.Equal(request.ClientIP) {
+					groups = append(groups, f.value...)
 				}
 			}
 		}
 	}
 
-	if len(groups) == 0 {
-		// return default
-		groups = r.clientGroupsBlock["default"]
-	}
-
-	var result []string
-
-	for _, g := range groups {
-		if !r.isGroupDisabled(g) {
-			result = append(result, g)
-		}
-	}
-
-	sort.Strings(result)
-
-	return result
+	return groups
 }
 
 func (r *BlockingResolver) matches(groupsToCheck []string, m lists.Matcher,
 	domain string,
-) []string {
+) map[string]string {
 	return m.Match(domain, groupsToCheck)
+}
+
+// obfuscateMatches returns matches with each rule obfuscated when log privacy is enabled,
+// for logging. Group names are configuration, so they are kept.
+func obfuscateMatches(matches map[string]string) map[string]string {
+	if !util.LogPrivacy.Load() {
+		return matches
+	}
+
+	res := make(map[string]string, len(matches))
+	for group, rule := range matches {
+		res[group] = util.Obfuscate(rule)
+	}
+
+	return res
+}
+
+// formatBlockReason renders a block reason of the form
+// "BLOCKED[ TYPE] (group: rule[, group: rule...])". Matched groups are sorted
+// so the rendered reason is deterministic when more than one group matches.
+func formatBlockReason(matches map[string]string, typeName string) string {
+	return renderBlockReason(matches, typeName, true)
+}
+
+// formatBlockReasonLabel renders a low-cardinality block reason of the form
+// "BLOCKED[ TYPE] (group[, group...])" — group names only, without the matched
+// rule. It is used as the `reason` Prometheus metric label so the label stays
+// bounded by the number of configured groups, regardless of deny-list size.
+func formatBlockReasonLabel(matches map[string]string, typeName string) string {
+	return renderBlockReason(matches, typeName, false)
+}
+
+// renderBlockReason runs twice for every blocked query, so it writes the reason
+// into one buffer instead of formatting and joining its parts.
+func renderBlockReason(matches map[string]string, typeName string, includeRules bool) string {
+	const typicalLen = 64
+
+	var reason strings.Builder
+
+	reason.Grow(typicalLen)
+	reason.WriteString("BLOCKED")
+
+	if typeName != "" {
+		reason.WriteByte(' ')
+		reason.WriteString(typeName)
+	}
+
+	if len(matches) == 0 {
+		return reason.String()
+	}
+
+	groups := make([]string, 0, len(matches))
+	for group := range matches {
+		groups = append(groups, group)
+	}
+
+	slices.Sort(groups)
+
+	for i, group := range groups {
+		if i == 0 {
+			reason.WriteString(" (")
+		} else {
+			reason.WriteString(", ")
+		}
+
+		reason.WriteString(group)
+
+		if includeRules {
+			reason.WriteString(": ")
+			reason.WriteString(matches[group])
+		}
+	}
+
+	reason.WriteByte(')')
+
+	return reason.String()
 }
 
 type blockHandler interface {
@@ -535,6 +709,8 @@ type zeroIPBlockHandler struct {
 type nxDomainBlockHandler struct {
 	BlockTimeSec uint32
 }
+
+type refusedBlockHandler struct{}
 
 type ipBlockHandler struct {
 	destinations    []net.IP
@@ -569,6 +745,10 @@ func (b nxDomainBlockHandler) handleBlock(question dns.Question, response *dns.M
 	response.Ns = []dns.RR{soa}
 }
 
+func (b refusedBlockHandler) handleBlock(_ dns.Question, response *dns.Msg) {
+	response.Rcode = dns.RcodeRefused
+}
+
 func (b ipBlockHandler) handleBlock(question dns.Question, response *dns.Msg) {
 	for _, ip := range b.destinations {
 		answer, _ := util.CreateAnswerFromQuestion(question, ip, b.BlockTimeSec)
@@ -585,9 +765,7 @@ func (b ipBlockHandler) handleBlock(question dns.Question, response *dns.Msg) {
 }
 
 func (r *BlockingResolver) queryForFQIdentifierIPs(ctx context.Context, identifier string) (*[]net.IP, time.Duration) {
-	ctx, logger := r.logWith(ctx, func(logger *logrus.Entry) *logrus.Entry {
-		return log.WithPrefix(logger, "client_id_cache")
-	})
+	ctx, logger := r.logWithFields(ctx, log.PrefixFields(r.Type()+".client_id_cache"))
 
 	var result []net.IP
 
@@ -623,13 +801,9 @@ func (r *BlockingResolver) queryForFQIdentifierIPs(ctx context.Context, identifi
 }
 
 func (r *BlockingResolver) initFQDNIPCache(ctx context.Context) {
-	identifiers := maps.Keys(r.clientGroupsBlock)
-
-	for _, identifier := range identifiers {
-		if isFQDN(identifier) {
-			iPs, ttl := r.queryForFQIdentifierIPs(ctx, identifier)
-			r.fqdnIPCache.Put(identifier, iPs, ttl)
-		}
+	for _, f := range r.clientGroups.fqdns {
+		iPs, ttl := r.queryForFQIdentifierIPs(ctx, f.identifier)
+		r.fqdnIPCache.Put(f.identifier, iPs, ttl)
 	}
 }
 

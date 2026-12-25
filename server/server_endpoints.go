@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"html/template"
 	"io"
@@ -32,6 +34,7 @@ const (
 	dnsContentType     = "application/dns-message"
 	htmlContentType    = "text/html; charset=UTF-8"
 	yamlContentType    = "text/yaml"
+	jsonContentType    = "application/json"
 )
 
 func (s *Server) createOpenAPIInterfaceImpl() (impl api.StrictServerInterface, err error) {
@@ -50,12 +53,28 @@ func (s *Server) createOpenAPIInterfaceImpl() (impl api.StrictServerInterface, e
 		return nil, fmt.Errorf("no cache API implementation found %w", err)
 	}
 
-	customDNS, err := resolver.GetFromChainWithType[api.CustomDNSControl](s.queryResolver)
+	// Statistics are optional: if no provider is in the chain, degrade to a nil
+	// provider (the /api/stats endpoint returns 503) instead of failing
+	// construction of the entire API.
+	statsProvider, err := resolver.GetFromChainWithType[api.StatsProvider](s.queryResolver)
 	if err != nil {
-		return nil, fmt.Errorf("no custom DNS API implementation found %w", err)
+		log.Log().Warnf("no stats API implementation found, /api/stats will be unavailable: %v", err)
+
+		statsProvider = nil
 	}
 
-	return api.NewOpenAPIInterfaceImpl(bControl, s, refresher, cacheControl, customDNS), nil
+	// Custom DNS is always in the chain (NewCustomDNSResolver is unconditional), but
+	// degrade to a nil provider rather than fail the whole API if that ever changes.
+	customDNS, err := resolver.GetFromChainWithType[api.CustomDNSControl](s.queryResolver)
+	if err != nil {
+		log.Log().Warnf("no custom DNS API implementation found, /api/dns/records will be unavailable: %v", err)
+
+		customDNS = nil
+	}
+
+	return api.NewOpenAPIInterfaceImpl(
+		bControl, s, refresher, cacheControl, customDNS, statsProvider, s.cfg.ParsedTrustedProxies()...,
+	), nil
 }
 
 func (s *Server) registerDoHEndpoints(router *chi.Mux, cfg *config.Config) {
@@ -124,21 +143,70 @@ func (s *Server) dohPostRequestHandler(rw http.ResponseWriter, req *http.Request
 }
 
 func (s *Server) processDohMessage(rawMsg []byte, rw http.ResponseWriter, httpReq *http.Request) {
-	msg := new(dns.Msg)
-	if err := msg.Unpack(rawMsg); err != nil {
+	badRequest := func(err error) {
 		logger().Error("can't deserialize message: ", err)
 		http.Error(rw, err.Error(), http.StatusBadRequest)
+	}
+
+	// The DNS listeners refuse a message by its header before they unpack the rest, and so does
+	// DoH: a query with more than one question, for example, is a format error (RFC 9619 §4).
+	var header dns.Header
+	if err := binary.Read(bytes.NewReader(rawMsg), binary.BigEndian, &header); err != nil {
+		badRequest(err)
 
 		return
 	}
 
-	ctx, dnsReq := newRequestFromHTTP(httpReq.Context(), httpReq, msg)
+	// Unpack sets the header of msg before the rest, so a refusal has it when the rest fails.
+	msg := new(dns.Msg)
+	unpackErr := msg.Unpack(rawMsg)
 
-	s.handleReq(ctx, dnsReq, httpMsgWriter{rw})
+	// A message without a question, which the DNS listeners let through (acceptQuery), goes on
+	// here too when it unpacks. One that does not is answered as the header says, as before.
+	action := dns.DefaultMsgAcceptFunc(header)
+	if unpackErr == nil {
+		action = acceptQuery(header)
+	}
+
+	switch action {
+	case dns.MsgAccept:
+		if unpackErr != nil {
+			badRequest(unpackErr)
+
+			return
+		}
+	case dns.MsgIgnore:
+		// the DNS listeners send no reply
+		http.Error(rw, "message is not a query", http.StatusBadRequest)
+
+		return
+	case dns.MsgReject, dns.MsgRejectNotImplemented:
+		// the reply of the DNS listeners: the header of the request with the RCODE, no sections
+		m := &dns.Msg{MsgHdr: msg.MsgHdr}
+		m.SetRcodeFormatError(msg)
+		m.Zero = false
+
+		if action == dns.MsgRejectNotImplemented {
+			m.Opcode, m.Rcode = msg.Opcode, dns.RcodeNotImplemented
+		}
+
+		util.LogOnError(httpReq.Context(), "can't write message: ", httpMsgWriter{rw: rw}.WriteMsg(m))
+
+		return
+	}
+
+	ctx, dnsReq := newRequestFromHTTP(httpReq.Context(), httpReq, msg, s.cfg.ParsedTrustedProxies()...)
+
+	if s.handleReq(ctx, dnsReq, httpMsgWriter{rw: rw, encrypted: httpReq.TLS != nil}) {
+		// An HTTP request cannot be left without a response as a DNS query can: RFC 6585 §4.
+		http.Error(rw, "rate limit exceeded", http.StatusTooManyRequests)
+	}
 }
 
 type httpMsgWriter struct {
 	rw http.ResponseWriter
+	// encrypted says that the request came over TLS that this server ends
+	encrypted bool
 }
 
 func (r httpMsgWriter) WriteMsg(msg *dns.Msg) error {
@@ -165,11 +233,13 @@ func (r httpMsgWriter) WriteMsg(msg *dns.Msg) error {
 }
 
 func getSmallestTTLFromAnswer(msg *dns.Msg) uint32 {
-	var ttl uint32 = 0
-	for _, a := range msg.Answer {
-		if a.Header().Ttl < ttl || ttl == 0 {
-			ttl = a.Header().Ttl
-		}
+	if len(msg.Answer) == 0 {
+		return 0
+	}
+
+	ttl := msg.Answer[0].Header().Ttl
+	for _, a := range msg.Answer[1:] {
+		ttl = min(ttl, a.Header().Ttl)
 	}
 
 	return ttl
@@ -181,7 +251,7 @@ func (s *Server) Query(
 	msg := util.NewMsgWithQuestion(question, qType)
 	clientID := extractClientIDFromHost(serverHost)
 
-	ctx, req := newRequest(ctx, clientIP, clientID, model.RequestProtocolTCP, msg)
+	ctx, req := newHTTPRequest(ctx, clientIP, clientID, msg)
 
 	return s.resolve(ctx, req)
 }
@@ -191,12 +261,14 @@ func createHTTPRouter(cfg *config.Config, openAPIImpl api.StrictServerInterface)
 
 	// Apply API key authentication middleware if configured
 	if cfg.API.IsEnabled() {
-		router.Use(APIKeyAuthMiddleware(cfg.API.APIKey))
+		router.Use(APIKeyAuthMiddleware(cfg.API.APIKey.Reveal()))
 	}
 
 	api.RegisterOpenAPIEndpoints(router, openAPIImpl)
 
-	configureDebugHandler(router)
+	if cfg.Pprof.Enable {
+		configureDebugHandler(router)
+	}
 
 	configureDocsHandler(router)
 
@@ -216,6 +288,12 @@ func configureDocsHandler(router *chi.Mux) {
 		writer.Header().Set(contentTypeHeader, yamlContentType)
 		_, err := writer.Write([]byte(docs.OpenAPI))
 		logAndResponseWithError(err, "can't write OpenAPI definition file: ", writer)
+	})
+
+	router.Get("/docs/config.schema.json", func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set(contentTypeHeader, jsonContentType)
+		_, err := writer.Write(docs.ConfigSchema)
+		logAndResponseWithError(err, "can't write config JSON schema file: ", writer)
 	})
 }
 
@@ -266,9 +344,16 @@ func configureRootHandler(cfg *config.Config, router *chi.Mux) {
 				Title: "Interactive Rest API Documentation (RapiDoc)",
 			},
 			{
+				URL:   "/docs/config.schema.json",
+				Title: "Configuration JSON Schema",
+			},
+		}
+
+		if cfg.Pprof.Enable {
+			pd.Links = append(pd.Links, HandlerLink{
 				URL:   "/debug/",
 				Title: "Go Profiler",
-			},
+			})
 		}
 
 		if cfg.Prometheus.Enable {

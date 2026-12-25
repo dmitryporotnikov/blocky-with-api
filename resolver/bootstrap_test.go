@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
 	"sync/atomic"
 
@@ -181,6 +182,125 @@ var _ = Describe("Bootstrap", Label("bootstrap"), func() {
 			})
 		})
 
+		Context("using a resolvFile", func() {
+			When("the file lists nameservers", func() {
+				var resolvFile *os.File
+
+				BeforeEach(func() {
+					resolvFile = TempFile("nameserver 9.9.9.9\nnameserver 1.0.0.1\n")
+					DeferCleanup(func() {
+						_ = resolvFile.Close()
+						_ = os.Remove(resolvFile.Name())
+					})
+
+					sutConfig = config.Config{
+						BootstrapDNS: []config.BootstrappedUpstream{
+							{ResolvFile: resolvFile.Name()},
+						},
+					}
+				})
+
+				It("uses the file's nameservers as bootstrap upstreams", func() {
+					Expect(sut).ShouldNot(BeNil())
+					Expect(sut.bootstraped).Should(HaveLen(2))
+
+					var ips []net.IP
+					for _, serverIPs := range sut.bootstraped {
+						ips = append(ips, serverIPs...)
+					}
+
+					Expect(ips).Should(ConsistOf(net.ParseIP("9.9.9.9"), net.ParseIP("1.0.0.1")))
+				})
+			})
+
+			When("the file lists an IPv6 nameserver", func() {
+				var resolvFile *os.File
+
+				BeforeEach(func() {
+					resolvFile = TempFile("nameserver 2606:4700:4700::1111\n")
+					DeferCleanup(func() {
+						_ = resolvFile.Close()
+						_ = os.Remove(resolvFile.Name())
+					})
+
+					sutConfig = config.Config{
+						BootstrapDNS: []config.BootstrappedUpstream{
+							{ResolvFile: resolvFile.Name()},
+						},
+					}
+				})
+
+				It("uses the IPv6 nameserver as a bootstrap upstream", func() {
+					Expect(sut).ShouldNot(BeNil())
+					Expect(sut.bootstraped).Should(HaveLen(1))
+
+					var ips []net.IP
+					for _, serverIPs := range sut.bootstraped {
+						ips = append(ips, serverIPs...)
+					}
+
+					Expect(ips).Should(ConsistOf(Equal(net.ParseIP("2606:4700:4700::1111"))))
+				})
+			})
+
+			When("the file does not exist", func() {
+				It("errors", func() {
+					cfg := config.Config{
+						BootstrapDNS: []config.BootstrappedUpstream{
+							{ResolvFile: "/does/not/exist/resolv.conf"},
+						},
+					}
+
+					_, err := NewBootstrap(ctx, &cfg)
+					Expect(err).Should(HaveOccurred())
+					Expect(err.Error()).Should(ContainSubstring("resolvFile"))
+				})
+			})
+
+			When("the file has no usable nameservers", func() {
+				It("errors", func() {
+					resolvFile := TempFile("# only comments and a search domain\nsearch example.com\n")
+					DeferCleanup(func() {
+						_ = resolvFile.Close()
+						_ = os.Remove(resolvFile.Name())
+					})
+
+					cfg := config.Config{
+						BootstrapDNS: []config.BootstrappedUpstream{
+							{ResolvFile: resolvFile.Name()},
+						},
+					}
+
+					_, err := NewBootstrap(ctx, &cfg)
+					Expect(err).Should(HaveOccurred())
+					Expect(err.Error()).Should(ContainSubstring("no usable nameservers"))
+				})
+			})
+
+			When("combined with an inline upstream or ips in the same entry", func() {
+				It("errors instead of silently ignoring them", func() {
+					resolvFile := TempFile("nameserver 9.9.9.9\n")
+					DeferCleanup(func() {
+						_ = resolvFile.Close()
+						_ = os.Remove(resolvFile.Name())
+					})
+
+					cfg := config.Config{
+						BootstrapDNS: []config.BootstrappedUpstream{
+							{
+								ResolvFile: resolvFile.Name(),
+								Upstream:   config.Upstream{Net: config.NetProtocolTcpUdp, Host: "1.1.1.1", Port: 53},
+							},
+						},
+					}
+
+					_, err := NewBootstrap(ctx, &cfg)
+					Expect(err).Should(HaveOccurred())
+					Expect(err.Error()).Should(ContainSubstring("cannot be combined"))
+				})
+			})
+		})
+
 		Context("using encrypted DNS", func() {
 			When("IPs are missing", func() {
 				It("errors", func() {
@@ -298,7 +418,7 @@ var _ = Describe("Bootstrap", Label("bootstrap"), func() {
 
 		When("upstream returns an error response", func() {
 			It("an error is returned", func() {
-				bootstrapResponse := &dns.Msg{MsgHdr: dns.MsgHdr{Rcode: dns.RcodeServerFailure}}
+				bootstrapResponse := &dns.Msg{Rcode: dns.RcodeNameError}
 
 				bootstrapUpstream.On("Resolve", mock.Anything).Return(&model.Response{Res: bootstrapResponse}, nil)
 
@@ -308,6 +428,55 @@ var _ = Describe("Bootstrap", Label("bootstrap"), func() {
 				Expect(err.Error()).Should(ContainSubstring("no such host"))
 				Expect(ips).Should(BeEmpty())
 			})
+		})
+
+		When("upstream answers the A query with a failure reply", func() {
+			// answer answers the A query with a reply that has the RCODE a, and the AAAA query with aaaa
+			answer := func(a int, aaaa *dns.Msg) {
+				bootstrapUpstream.On("Resolve", mock.Anything)
+				bootstrapUpstream.ResponseFn = func(request *dns.Msg) *dns.Msg {
+					if request.Question[0].Qtype == dns.TypeAAAA {
+						return aaaa
+					}
+
+					return &dns.Msg{Rcode: a}
+				}
+			}
+
+			DescribeTable("the error names the failure when the host has no address",
+				func(a int, aaaa *dns.Msg, named string) {
+					answer(a, aaaa)
+
+					ips, err := sut.resolve(ctx, "host.example", config.IPVersionDual.QTypes())
+
+					Expect(err).Should(MatchError(ContainSubstring(
+						"DNS query failed for host.example (type A): the upstream answered " + named)))
+					Expect(err).ShouldNot(MatchError(ContainSubstring("no such host")))
+					Expect(ips).Should(BeEmpty())
+				},
+				Entry("SERVFAIL, and the AAAA query got SERVFAIL too",
+					dns.RcodeServerFailure, &dns.Msg{Rcode: dns.RcodeServerFailure}, "SERVFAIL"),
+				Entry("SERVFAIL, and the host has no AAAA record", dns.RcodeServerFailure, &dns.Msg{}, "SERVFAIL"),
+				Entry("REFUSED, and the host has no AAAA record", dns.RcodeRefused, &dns.Msg{}, "REFUSED"),
+				Entry("NOTIMP, and the AAAA query got REFUSED",
+					dns.RcodeNotImplemented, &dns.Msg{Rcode: dns.RcodeRefused}, "NOTIMP"),
+			)
+
+			DescribeTable("the addresses of the AAAA query are used",
+				func(a int) {
+					aaaa, err := util.NewMsgWithAnswer("host.example.", 123, AAAA, net.IPv6loopback.String())
+					Expect(err).Should(Succeed())
+
+					answer(a, aaaa)
+
+					ips, err := sut.resolve(ctx, "host.example", config.IPVersionDual.QTypes())
+
+					Expect(err).Should(Succeed())
+					Expect(ips).Should(Equal([]net.IP{net.IPv6loopback}))
+				},
+				Entry("after SERVFAIL", dns.RcodeServerFailure),
+				Entry("after REFUSED", dns.RcodeRefused),
+			)
 		})
 
 		When("called from another UpstreamResolver", func() {
@@ -417,7 +586,7 @@ var _ = Describe("Bootstrap", Label("bootstrap"), func() {
 			})
 
 			It("errors for unknown host", func() {
-				bootstrapResponse := &dns.Msg{MsgHdr: dns.MsgHdr{Rcode: dns.RcodeServerFailure}}
+				bootstrapResponse := &dns.Msg{Rcode: dns.RcodeNameError}
 
 				bootstrapUpstream.On("Resolve", mock.Anything).Return(&model.Response{Res: bootstrapResponse}, nil)
 
@@ -589,6 +758,48 @@ var _ = Describe("Bootstrap", Label("bootstrap"), func() {
 		})
 	})
 
+	Describe("HTTP transport dial fallback", func() {
+		var m *mockResolver
+
+		BeforeEach(func() {
+			sutConfig.ConnectIPVersion = config.IPVersionDual
+		})
+
+		JustBeforeEach(func() {
+			m = &mockResolver{AnswerFn: autoAnswer}
+			sut.resolver = m
+
+			m.On("Resolve", mock.Anything).Times(len(config.IPVersionDual.QTypes()))
+		})
+
+		It("falls back to the next resolved address when a dial fails", func() {
+			var dialed []string
+
+			sut.dialer = funcDialer{fn: func(_ context.Context, _, addr string) (net.Conn, error) {
+				dialed = append(dialed, addr)
+
+				// Fail the first dial to mimic dialing an unreachable address
+				// family (e.g. an AAAA on an IPv4-only host); succeed on fallback.
+				if len(dialed) == 1 {
+					return nil, errors.New("network is unreachable")
+				}
+
+				return aMockConn, nil
+			}}
+
+			t := sut.NewHTTPTransport()
+
+			conn, err := t.DialContext(ctx, config.IPVersionDual.Net(), "example.com:0")
+
+			Expect(err).Should(Succeed())
+			Expect(conn).Should(Equal(aMockConn))
+			Expect(dialed).Should(HaveLen(2))             // first failed, fell back to the second
+			Expect(dialed[0]).ShouldNot(Equal(dialed[1])) // a different resolved address
+
+			m.AssertExpectations(GinkgoT())
+		})
+	})
+
 	Describe("multiple upstreams", func() {
 		var (
 			mockUpstream1 *MockUDPUpstreamServer
@@ -596,8 +807,25 @@ var _ = Describe("Bootstrap", Label("bootstrap"), func() {
 		)
 
 		BeforeEach(func() {
-			mockUpstream1 = NewMockUDPUpstreamServer().WithAnswerRR("example.com 123 IN A 123.124.122.122")
-			mockUpstream2 = NewMockUDPUpstreamServer().WithAnswerRR("example.com 123 IN A 123.124.122.122")
+			// The first answer cancels the request to the other upstream, which may not
+			// have been sent yet. So neither answers before both have been queried.
+			var (
+				queried     atomic.Int32
+				bothQueried = make(chan struct{})
+			)
+
+			answer := rrAnswerFn("example.com 123 IN A 123.124.122.122")
+			answerWhenBothQueried := func(request *dns.Msg) *dns.Msg {
+				if queried.Add(1) == 2 {
+					close(bothQueried)
+				}
+				<-bothQueried
+
+				return answer(request)
+			}
+
+			mockUpstream1 = NewMockUDPUpstreamServer().WithAnswerFn(answerWhenBothQueried)
+			mockUpstream2 = NewMockUDPUpstreamServer().WithAnswerFn(answerWhenBothQueried)
 
 			sutConfig.BootstrapDNS = []config.BootstrappedUpstream{
 				{Upstream: mockUpstream1.Start()},
@@ -610,10 +838,9 @@ var _ = Describe("Bootstrap", Label("bootstrap"), func() {
 
 			Expect(err).To(Succeed())
 
-			Eventually(func(g Gomega) {
-				g.Expect(mockUpstream1.GetCallCount()).To(Equal(1))
-				g.Expect(mockUpstream2.GetCallCount()).To(Equal(1))
-			}, "100ms").Should(Succeed())
+			// calls are counted before answering, and resolve returns only after an answer
+			Expect(mockUpstream1.GetCallCount()).To(Equal(1))
+			Expect(mockUpstream2.GetCallCount()).To(Equal(1))
 		})
 	})
 

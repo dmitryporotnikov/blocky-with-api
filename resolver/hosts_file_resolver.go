@@ -4,14 +4,14 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
+	"sync/atomic"
 
 	"github.com/0xERR0R/blocky/config"
 	"github.com/0xERR0R/blocky/lists"
 	"github.com/0xERR0R/blocky/lists/parsers"
 	"github.com/0xERR0R/blocky/model"
 	"github.com/0xERR0R/blocky/util"
-	"github.com/ThinkChaos/parcour"
-	"github.com/ThinkChaos/parcour/jobgroup"
 	"github.com/miekg/dns"
 	"github.com/sirupsen/logrus"
 )
@@ -19,8 +19,6 @@ import (
 const (
 	// reduce initial capacity so we don't waste memory if there are less entries than before
 	memReleaseFactor = 2
-
-	producersBuffCap = 1000
 )
 
 type HostsFileEntry = parsers.HostsFileEntry
@@ -30,7 +28,8 @@ type HostsFileResolver struct {
 	NextResolver
 	typed
 
-	hosts      splitHostsFileData
+	// hosts is replaced as a whole on each reload, while queries read it
+	hosts      atomic.Pointer[splitHostsFileData]
 	downloader lists.FileDownloader
 }
 
@@ -44,6 +43,8 @@ func NewHostsFileResolver(ctx context.Context,
 
 		downloader: lists.NewDownloader(cfg.Loading.Downloads, bootstrap.NewHTTPTransport()),
 	}
+
+	r.hosts.Store(&splitHostsFileData{})
 
 	err := cfg.Loading.StartPeriodicRefresh(ctx, r.loadSources, func(err error) {
 		_, logger := r.log(ctx)
@@ -60,10 +61,13 @@ func NewHostsFileResolver(ctx context.Context,
 func (r *HostsFileResolver) LogConfig(logger *logrus.Entry) {
 	r.cfg.LogConfig(logger)
 
-	logger.Infof("cache entries = %d", r.hosts.len())
+	logger.Infof("cache entries = %d", r.hosts.Load().len())
 }
 
-func (r *HostsFileResolver) handleReverseDNS(request *model.Request) *model.Response {
+// handleReverseDNS answers a PTR query for the reverse name of an address in the hosts
+// files. A query for another type at such a name is marked as one for an existing name
+// by Resolve, which finds the reverse name in arpaNames.
+func (r *HostsFileResolver) handleReverseDNS(hosts splitHostsFileData, request *model.Request) *model.Response {
 	question := request.Req.Question[0]
 	if question.Qtype != dns.TypePTR {
 		return nil
@@ -75,37 +79,56 @@ func (r *HostsFileResolver) handleReverseDNS(request *model.Request) *model.Resp
 		return nil
 	}
 
-	if r.cfg.FilterLoopback && questionIP.IsLoopback() {
+	hostNames := r.lookupHostNames(hosts, questionIP)
+	if len(hostNames) == 0 {
+		return nil
+	}
+
+	hdr := util.CreateHeader(question, r.cfg.HostsTTL.SecondsU32())
+	answers := make([]dns.RR, 0, len(hostNames))
+
+	for _, name := range hostNames {
+		ptr := new(dns.PTR)
+		ptr.Ptr = dns.Fqdn(name)
+		ptr.Hdr = hdr
+		answers = append(answers, ptr)
+	}
+
+	return model.NewResponseWithAnswers(request, answers, model.ResponseTypeHOSTSFILE, "HOSTS FILE")
+}
+
+// lookupHostNames returns the host name and its aliases mapped to the given IP by the
+// loaded hosts files, or nil if there is no match. Loopback addresses are skipped when
+// FilterLoopback is enabled. Only in-memory data is consulted (no network I/O).
+func (r *HostsFileResolver) lookupHostNames(hosts splitHostsFileData, ip net.IP) []string {
+	if r.cfg.FilterLoopback && ip.IsLoopback() {
 		// skip the search: we won't find anything
 		return nil
 	}
 
 	// search only in the hosts with an IP version that matches the question
-	hostsData := r.hosts.v4
-	if questionIP.To4() == nil {
-		hostsData = r.hosts.v6
+	hostsData := hosts.v4
+	if ip.To4() == nil {
+		hostsData = hosts.v6
 	}
 
 	for host, hostData := range hostsData.hosts {
-		if hostData.IP.Equal(questionIP) {
-			var answers []dns.RR
-			ptr := new(dns.PTR)
-			ptr.Ptr = dns.Fqdn(host)
-			ptr.Hdr = util.CreateHeader(question, r.cfg.HostsTTL.SecondsU32())
-			answers = append(answers, ptr)
+		if hostData.IP.Equal(ip) {
+			names := make([]string, 0, len(hostData.Aliases)+1)
+			names = append(names, host)
+			names = append(names, hostData.Aliases...)
 
-			for _, alias := range hostData.Aliases {
-				ptrAlias := new(dns.PTR)
-				ptrAlias.Ptr = dns.Fqdn(alias)
-				ptrAlias.Hdr = ptr.Hdr
-				answers = append(answers, ptrAlias)
-			}
-
-			return model.NewResponseWithAnswers(request, answers, model.ResponseTypeHOSTSFILE, "HOSTS FILE")
+			return names
 		}
 	}
 
 	return nil
+}
+
+// LookupReverse returns the host names mapped to the given IP by the loaded hosts
+// files, consulting only in-memory data (no network I/O). Returns nil if there is no match.
+func (r *HostsFileResolver) LookupReverse(ip net.IP) []string {
+	return r.lookupHostNames(*r.hosts.Load(), ip)
 }
 
 func (r *HostsFileResolver) Resolve(ctx context.Context, request *model.Request) (*model.Response, error) {
@@ -115,7 +138,11 @@ func (r *HostsFileResolver) Resolve(ctx context.Context, request *model.Request)
 
 	ctx, logger := r.log(ctx)
 
-	reverseResp := r.handleReverseDNS(request)
+	// Load the hosts once, so that the answer and the check whether the name
+	// exists come from the same data, even if a reload replaces it meanwhile.
+	hosts := *r.hosts.Load()
+
+	reverseResp := r.handleReverseDNS(hosts, request)
 	if reverseResp != nil {
 		return reverseResp, nil
 	}
@@ -123,23 +150,30 @@ func (r *HostsFileResolver) Resolve(ctx context.Context, request *model.Request)
 	question := request.Req.Question[0]
 	domain := util.ExtractDomain(question)
 
-	response := r.resolve(question, domain)
+	response := r.resolve(hosts, question, domain)
 	if response != nil {
 		logger.WithFields(logrus.Fields{
-			"answer": util.AnswerToString(response),
-			"domain": util.Obfuscate(domain),
+			logFieldAnswer: util.Obfuscate(util.AnswerToString(response)),
+			logFieldDomain: util.Obfuscate(domain),
 		}).Debugf("returning hosts file entry")
 
 		return model.NewResponseWithAnswers(request, response, model.ResponseTypeHOSTSFILE, "HOSTS FILE"), nil
 	}
 
-	logger.WithField("next_resolver", Name(r.next)).Trace("go to next resolver")
+	// the name exists, so the next resolver must not deny it
+	if hosts.hasName(domain) {
+		request.HasLocalRecords = true
+	}
+
+	if isTraceEnabled(logger) {
+		logger.WithField("next_resolver", Name(r.next)).Trace("go to next resolver")
+	}
 
 	return r.next.Resolve(ctx, request)
 }
 
-func (r *HostsFileResolver) resolve(question dns.Question, domain string) []dns.RR {
-	ip := r.hosts.getIP(dns.Type(question.Qtype), domain)
+func (r *HostsFileResolver) resolve(hosts splitHostsFileData, question dns.Question, domain string) []dns.RR {
+	ip := hosts.getIP(dns.Type(question.Qtype), domain)
 	if ip == nil {
 		return nil
 	}
@@ -158,50 +192,30 @@ func (r *HostsFileResolver) loadSources(ctx context.Context) error {
 
 	logger.Debug("loading hosts files")
 
-	//nolint:ineffassign,staticcheck,wastedassign // keep `ctx :=` so if we use ctx in the future, we use the correct one
-	consumersGrp, ctx := jobgroup.WithContext(ctx)
-	defer consumersGrp.Close()
+	newHosts := newSplitHostsDataWithSameCapacity(*r.hosts.Load())
+	read := func(i int, source config.BytesSource, hostsChan chan<- *HostsFileEntry) error {
+		locInfo := fmt.Sprintf("item #%d", i)
 
-	producersGrp := jobgroup.WithMaxConcurrency(consumersGrp, r.cfg.Loading.Concurrency)
-	defer producersGrp.Close()
+		opener, err := lists.NewSourceOpener(locInfo, source, r.downloader)
+		if err != nil {
+			return fmt.Errorf("failed to create source opener for %s: %w", locInfo, err)
+		}
 
-	producers := parcour.NewProducersWithBuffer[*HostsFileEntry](producersGrp, consumersGrp, producersBuffCap)
-	defer producers.Close()
-
-	for i, source := range r.cfg.Sources {
-		producers.GoProduce(func(ctx context.Context, hostsChan chan<- *HostsFileEntry) error {
-			locInfo := fmt.Sprintf("item #%d", i)
-
-			opener, err := lists.NewSourceOpener(locInfo, source, r.downloader)
-			if err != nil {
-				return fmt.Errorf("failed to create source opener for %s: %w", locInfo, err)
-			}
-
-			err = r.parseFile(ctx, opener, hostsChan)
-			if err != nil {
-				return fmt.Errorf("error parsing %s: %w", opener, err) // err is parsers.ErrTooManyErrors
-			}
-
-			return nil
-		})
-	}
-
-	newHosts := newSplitHostsDataWithSameCapacity(r.hosts)
-
-	producers.GoConsume(func(ctx context.Context, ch <-chan *HostsFileEntry) error {
-		for entry := range ch {
-			newHosts.add(entry)
+		err = r.parseFile(ctx, opener, hostsChan)
+		if err != nil {
+			return fmt.Errorf("error parsing %s: %w", opener, err) // err is parsers.ErrTooManyErrors
 		}
 
 		return nil
-	})
-
-	err := producers.Wait()
+	}
+	err := lists.LoadSources(ctx, r.cfg.Sources, r.cfg.Loading.Concurrency, read, newHosts.add)
 	if err != nil {
 		return fmt.Errorf("failed to load hosts file sources: %w", err)
 	}
 
-	r.hosts = newHosts
+	newHosts.indexArpaNames()
+
+	r.hosts.Store(&newHosts)
 
 	return nil
 }
@@ -230,7 +244,7 @@ func (r *HostsFileResolver) parseFile(
 		}
 
 		// Ignore loopback, if so configured
-		if r.cfg.FilterLoopback && (entry.IP.IsLoopback() || entry.Name == "localhost") {
+		if r.cfg.FilterLoopback && (entry.IP.IsLoopback() || strings.EqualFold(entry.Name, localhostName)) {
 			return nil
 		}
 
@@ -248,6 +262,12 @@ func (r *HostsFileResolver) parseFile(
 type splitHostsFileData struct {
 	v4 hostsFileData
 	v6 hostsFileData
+
+	// arpaNames holds the other names in `arpa` that exist through the hosts
+	// files: the reverse names of their addresses in the special-use reverse
+	// zones, and the ancestors of those and of their names in `arpa` (see
+	// indexArpaNames).
+	arpaNames map[string]struct{}
 }
 
 func newSplitHostsDataWithSameCapacity(other splitHostsFileData) splitHostsFileData {
@@ -274,6 +294,54 @@ func (d splitHostsFileData) getIP(qType dns.Type, domain string) net.IP {
 	}
 
 	return nil
+}
+
+// hasName reports whether domain exists through the hosts files: it has an address of
+// either IP version, or it is one of arpaNames.
+func (d splitHostsFileData) hasName(domain string) bool {
+	if _, ok := d.arpaNames[domain]; ok {
+		return true
+	}
+
+	return d.v4.getIP(domain) != nil || d.v6.getIP(domain) != nil
+}
+
+// indexArpaNames fills arpaNames from the loaded hosts and aliases. The aliases are
+// indexed on their own: a later entry for the same name replaces the host, but not the
+// aliases of the earlier one.
+func (d *splitHostsFileData) indexArpaNames() {
+	d.arpaNames = make(map[string]struct{})
+	seenIPs := make(map[string]struct{})
+
+	addName := func(name string, ip net.IP) {
+		addArpaAncestors(d.arpaNames, name)
+
+		key := string(ip)
+		if _, ok := seenIPs[key]; ok {
+			return
+		}
+
+		seenIPs[key] = struct{}{}
+
+		reverse, err := dns.ReverseAddr(ip.String())
+		if err != nil || !isSUDNReverseName(reverse) {
+			return
+		}
+
+		reverse = strings.TrimSuffix(reverse, ".")
+		d.arpaNames[reverse] = struct{}{}
+		addArpaAncestors(d.arpaNames, reverse)
+	}
+
+	for _, data := range []hostsFileData{d.v4, d.v6} {
+		for name, host := range data.hosts {
+			addName(name, host.IP)
+		}
+
+		for alias, ip := range data.aliases {
+			addName(alias, ip)
+		}
+	}
 }
 
 func (d splitHostsFileData) add(entry *parsers.HostsFileEntry) {
@@ -318,9 +386,14 @@ func (d hostsFileData) getIP(hostname string) net.IP {
 }
 
 func (d hostsFileData) add(entry *parsers.HostsFileEntry) {
-	d.hosts[entry.Name] = hostData{entry.IP, entry.Aliases}
+	// queries are looked up by their lower case name
+	name := strings.ToLower(entry.Name)
+	aliases := make([]string, len(entry.Aliases))
 
-	for _, alias := range entry.Aliases {
-		d.aliases[alias] = entry.IP
+	for i, alias := range entry.Aliases {
+		aliases[i] = strings.ToLower(alias)
+		d.aliases[aliases[i]] = entry.IP
 	}
+
+	d.hosts[name] = hostData{entry.IP, aliases}
 }

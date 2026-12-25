@@ -53,4 +53,105 @@ To configure the DNS server in the FritzBox, please open in the FritzBox web int
 
 ![FritzBox DNS configuration](fb_dns_config.png "Logo Title Text 1")
 
---8<-- "docs/includes/abbreviations.md"
+## Running blocky behind a reverse proxy
+
+When Blocky's HTTP / DoH listener is fronted by a reverse proxy
+(nginx, Traefik, Caddy, HAProxy, ...), the TCP peer Blocky sees is
+the proxy, not the real client. By default Blocky uses the connection address
+and ignores forwarding headers. **When upgrading**, configure the actual proxy
+addresses to keep per-client rate limits, filtering and query logs:
+
+```yaml
+trustedProxies:
+  - 192.0.2.10
+  - 2001:db8:1::10/128
+```
+
+Only list addresses controlled by your proxies, not client networks. Configure
+the edge proxy to remove incoming `Forwarded` and `X-Forwarded-For` and set one
+from the connection address. Blocky walks the chain from right to left, stopping
+at the first untrusted address. A malformed chain or disagreement between the
+two headers makes Blocky use the connection address instead.
+
+!!! example "nginx"
+
+    ```nginx
+    location /dns-query {
+        proxy_pass http://blocky-backend:4000/dns-query;
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+    ```
+
+!!! example "Traefik (dynamic file config)"
+
+    ```yaml
+    http:
+      services:
+        blocky:
+          loadBalancer:
+            servers:
+              - url: "http://blocky-backend:4000"
+      middlewares: {}
+      # Traefik sets X-Forwarded-For automatically; no extra config needed.
+    ```
+
+## Running DoT/DoH behind a TCP proxy
+
+For DNS-over-TLS and HTTPS passthrough, HTTP forwarding headers are not
+available before Blocky handles the TLS connection. Enable the HAProxy PROXY
+protocol on the Blocky listener and configure the proxy to send it.
+
+!!! warning
+
+    List a listener under `ports.proxyProtocol` only when it is reachable only
+    from trusted proxies. When enabled, Blocky requires a PROXY protocol header
+    and uses the source address from that header as the client IP.
+
+    The PROXY protocol only covers TCP listeners. HTTP/3 (QUIC/UDP) cannot carry
+    a PROXY protocol header, so enabling `https` here automatically disables
+    HTTP/3. Plain DNS-over-UDP is likewise unaffected by `dns`.
+
+    The `http` and `https` listeners also serve the Prometheus metrics, the REST
+    API and the `/debug` pprof endpoints. Enabling `http`/`https` here makes *all*
+    of them require a PROXY protocol header, so anything that connects to that
+    port directly (e.g. a Prometheus scrape not routed through the proxy) is
+    rejected. Bind those tools behind the same trusted proxy, or expose metrics
+    and API on a separate listener without PROXY protocol.
+
+!!! example "Blocky"
+
+    ```yaml
+    ports:
+      https: 443
+      tls: 853
+      proxyProtocol:
+        - https
+        - tls
+    ```
+
+!!! example "nginx stream"
+
+    ```nginx
+    stream {
+        upstream blocky_dot {
+            server blocky-backend:853;
+        }
+
+        server {
+            listen 853;
+            proxy_pass blocky_dot;
+            proxy_protocol on;
+        }
+
+        upstream blocky_doh {
+            server blocky-backend:443;
+        }
+
+        server {
+            listen 443;
+            proxy_pass blocky_doh;
+            proxy_protocol on;
+        }
+    }
+    ```

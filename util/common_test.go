@@ -61,6 +61,21 @@ var _ = Describe("Common function tests", func() {
 					"AAAA (2001:db8:85a3:8d3:1319:8a2e:370:7344), CNAME (cname), PTR (ptr), \t0\tCLASS0\tNone\tns"))
 			})
 		})
+
+		When("LogPrivacy is enabled", func() {
+			BeforeEach(func() {
+				LogPrivacy.Store(true)
+			})
+
+			AfterEach(func() {
+				LogPrivacy.Store(false)
+			})
+
+			It("should still return the raw representation (obfuscation is the caller's job)", func() {
+				rr := []dns.RR{&dns.A{A: net.ParseIP("127.0.0.1")}}
+				Expect(AnswerToString(rr)).Should(Equal("A (127.0.0.1)"))
+			})
+		})
 	})
 
 	Describe("print question", func() {
@@ -342,6 +357,27 @@ var _ = Describe("Common function tests", func() {
 				Expect(soa.Minttl).Should(Equal(uint32(7200)))
 			})
 		})
+	})
+
+	DescribeTable("IsFailureRcode: every RCODE but NOERROR, NXDOMAIN and YXDOMAIN says that the server failed",
+		func(rcode int, failure bool) {
+			Expect(IsFailureRcode(rcode)).Should(Equal(failure))
+		},
+		Entry("NOERROR", dns.RcodeSuccess, false),
+		Entry("NXDOMAIN", dns.RcodeNameError, false),
+		Entry("YXDOMAIN", dns.RcodeYXDomain, false),
+		Entry("SERVFAIL", dns.RcodeServerFailure, true),
+		Entry("REFUSED", dns.RcodeRefused, true),
+		Entry("NOTIMP", dns.RcodeNotImplemented, true),
+		Entry("FORMERR", dns.RcodeFormatError, true),
+		Entry("NOTAUTH", dns.RcodeNotAuth, true),
+		Entry("BADVERS, an extended RCODE", dns.RcodeBadVers, true),
+	)
+
+	It("RcodeName names an RCODE, or gives its number if it has no name", func() {
+		Expect(RcodeName(dns.RcodeRefused)).Should(Equal("REFUSED"))
+		Expect(RcodeName(dns.RcodeBadVers)).Should(Equal("BADVERS"))
+		Expect(RcodeName(4000)).Should(Equal("RCODE 4000"))
 	})
 
 	Describe("ExtractRecords", func() {

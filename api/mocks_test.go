@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/0xERR0R/blocky/model"
+	"github.com/0xERR0R/blocky/stats"
 	"github.com/miekg/dns"
 	mock "github.com/stretchr/testify/mock"
 )
@@ -20,10 +21,19 @@ func NewMockBlockingControl(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockBlockingControl {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockBlockingControl{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -111,7 +121,7 @@ type MockBlockingControl_DisableBlocking_Call struct {
 //   - ctx context.Context
 //   - duration time.Duration
 //   - disableGroups []string
-func (_e *MockBlockingControl_Expecter) DisableBlocking(ctx interface{}, duration interface{}, disableGroups interface{}) *MockBlockingControl_DisableBlocking_Call {
+func (_e *MockBlockingControl_Expecter) DisableBlocking(ctx any, duration any, disableGroups any) *MockBlockingControl_DisableBlocking_Call {
 	return &MockBlockingControl_DisableBlocking_Call{Call: _e.mock.On("DisableBlocking", ctx, duration, disableGroups)}
 }
 
@@ -161,7 +171,7 @@ type MockBlockingControl_EnableBlocking_Call struct {
 
 // EnableBlocking is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *MockBlockingControl_Expecter) EnableBlocking(ctx interface{}) *MockBlockingControl_EnableBlocking_Call {
+func (_e *MockBlockingControl_Expecter) EnableBlocking(ctx any) *MockBlockingControl_EnableBlocking_Call {
 	return &MockBlockingControl_EnableBlocking_Call{Call: _e.mock.On("EnableBlocking", ctx)}
 }
 
@@ -194,10 +204,19 @@ func NewMockListRefresher(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockListRefresher {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockListRefresher{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -239,7 +258,7 @@ type MockListRefresher_RefreshLists_Call struct {
 
 // RefreshLists is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *MockListRefresher_Expecter) RefreshLists(ctx interface{}) *MockListRefresher_RefreshLists_Call {
+func (_e *MockListRefresher_Expecter) RefreshLists(ctx any) *MockListRefresher_RefreshLists_Call {
 	return &MockListRefresher_RefreshLists_Call{Call: _e.mock.On("RefreshLists", ctx)}
 }
 
@@ -272,10 +291,19 @@ func NewMockQuerier(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockQuerier {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockQuerier{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -332,7 +360,7 @@ type MockQuerier_Query_Call struct {
 //   - clientIP net.IP
 //   - question string
 //   - qType dns.Type
-func (_e *MockQuerier_Expecter) Query(ctx interface{}, serverHost interface{}, clientIP interface{}, question interface{}, qType interface{}) *MockQuerier_Query_Call {
+func (_e *MockQuerier_Expecter) Query(ctx any, serverHost any, clientIP any, question any, qType any) *MockQuerier_Query_Call {
 	return &MockQuerier_Query_Call{Call: _e.mock.On("Query", ctx, serverHost, clientIP, question, qType)}
 }
 
@@ -385,10 +413,19 @@ func NewMockCacheControl(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockCacheControl {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockCacheControl{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -419,7 +456,7 @@ type MockCacheControl_FlushCaches_Call struct {
 
 // FlushCaches is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *MockCacheControl_Expecter) FlushCaches(ctx interface{}) *MockCacheControl_FlushCaches_Call {
+func (_e *MockCacheControl_Expecter) FlushCaches(ctx any) *MockCacheControl_FlushCaches_Call {
 	return &MockCacheControl_FlushCaches_Call{Call: _e.mock.On("FlushCaches", ctx)}
 }
 
@@ -443,5 +480,445 @@ func (_c *MockCacheControl_FlushCaches_Call) Return() *MockCacheControl_FlushCac
 
 func (_c *MockCacheControl_FlushCaches_Call) RunAndReturn(run func(ctx context.Context)) *MockCacheControl_FlushCaches_Call {
 	_c.Run(run)
+	return _c
+}
+
+// NewMockCustomDNSControl creates a new instance of MockCustomDNSControl. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
+// The first argument is typically a *testing.T value.
+func NewMockCustomDNSControl(t interface {
+	mock.TestingT
+	Cleanup(func())
+}) *MockCustomDNSControl {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
+	mock := &MockCustomDNSControl{}
+	mock.Mock.Test(t)
+
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
+
+	return mock
+}
+
+// MockCustomDNSControl is an autogenerated mock type for the CustomDNSControl type
+type MockCustomDNSControl struct {
+	mock.Mock
+}
+
+type MockCustomDNSControl_Expecter struct {
+	mock *mock.Mock
+}
+
+func (_m *MockCustomDNSControl) EXPECT() *MockCustomDNSControl_Expecter {
+	return &MockCustomDNSControl_Expecter{mock: &_m.Mock}
+}
+
+// AddDNSRecord provides a mock function for the type MockCustomDNSControl
+func (_mock *MockCustomDNSControl) AddDNSRecord(domain string, recType string, value string, ttl uint32) error {
+	ret := _mock.Called(domain, recType, value, ttl)
+
+	if len(ret) == 0 {
+		panic("no return value specified for AddDNSRecord")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(string, string, string, uint32) error); ok {
+		r0 = returnFunc(domain, recType, value, ttl)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockCustomDNSControl_AddDNSRecord_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AddDNSRecord'
+type MockCustomDNSControl_AddDNSRecord_Call struct {
+	*mock.Call
+}
+
+// AddDNSRecord is a helper method to define mock.On call
+//   - domain string
+//   - recType string
+//   - value string
+//   - ttl uint32
+func (_e *MockCustomDNSControl_Expecter) AddDNSRecord(domain any, recType any, value any, ttl any) *MockCustomDNSControl_AddDNSRecord_Call {
+	return &MockCustomDNSControl_AddDNSRecord_Call{Call: _e.mock.On("AddDNSRecord", domain, recType, value, ttl)}
+}
+
+func (_c *MockCustomDNSControl_AddDNSRecord_Call) Run(run func(domain string, recType string, value string, ttl uint32)) *MockCustomDNSControl_AddDNSRecord_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 string
+		if args[0] != nil {
+			arg0 = args[0].(string)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 uint32
+		if args[3] != nil {
+			arg3 = args[3].(uint32)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *MockCustomDNSControl_AddDNSRecord_Call) Return(err error) *MockCustomDNSControl_AddDNSRecord_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockCustomDNSControl_AddDNSRecord_Call) RunAndReturn(run func(domain string, recType string, value string, ttl uint32) error) *MockCustomDNSControl_AddDNSRecord_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DeleteDNSRecord provides a mock function for the type MockCustomDNSControl
+func (_mock *MockCustomDNSControl) DeleteDNSRecord(domain string) error {
+	ret := _mock.Called(domain)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteDNSRecord")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(string) error); ok {
+		r0 = returnFunc(domain)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockCustomDNSControl_DeleteDNSRecord_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteDNSRecord'
+type MockCustomDNSControl_DeleteDNSRecord_Call struct {
+	*mock.Call
+}
+
+// DeleteDNSRecord is a helper method to define mock.On call
+//   - domain string
+func (_e *MockCustomDNSControl_Expecter) DeleteDNSRecord(domain any) *MockCustomDNSControl_DeleteDNSRecord_Call {
+	return &MockCustomDNSControl_DeleteDNSRecord_Call{Call: _e.mock.On("DeleteDNSRecord", domain)}
+}
+
+func (_c *MockCustomDNSControl_DeleteDNSRecord_Call) Run(run func(domain string)) *MockCustomDNSControl_DeleteDNSRecord_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 string
+		if args[0] != nil {
+			arg0 = args[0].(string)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockCustomDNSControl_DeleteDNSRecord_Call) Return(err error) *MockCustomDNSControl_DeleteDNSRecord_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockCustomDNSControl_DeleteDNSRecord_Call) RunAndReturn(run func(domain string) error) *MockCustomDNSControl_DeleteDNSRecord_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetDNSRecords provides a mock function for the type MockCustomDNSControl
+func (_mock *MockCustomDNSControl) GetDNSRecords() []ApiDNSRecord {
+	ret := _mock.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetDNSRecords")
+	}
+
+	var r0 []ApiDNSRecord
+	if returnFunc, ok := ret.Get(0).(func() []ApiDNSRecord); ok {
+		r0 = returnFunc()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]ApiDNSRecord)
+		}
+	}
+	return r0
+}
+
+// MockCustomDNSControl_GetDNSRecords_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetDNSRecords'
+type MockCustomDNSControl_GetDNSRecords_Call struct {
+	*mock.Call
+}
+
+// GetDNSRecords is a helper method to define mock.On call
+func (_e *MockCustomDNSControl_Expecter) GetDNSRecords() *MockCustomDNSControl_GetDNSRecords_Call {
+	return &MockCustomDNSControl_GetDNSRecords_Call{Call: _e.mock.On("GetDNSRecords")}
+}
+
+func (_c *MockCustomDNSControl_GetDNSRecords_Call) Run(run func()) *MockCustomDNSControl_GetDNSRecords_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockCustomDNSControl_GetDNSRecords_Call) Return(apiDNSRecords []ApiDNSRecord) *MockCustomDNSControl_GetDNSRecords_Call {
+	_c.Call.Return(apiDNSRecords)
+	return _c
+}
+
+func (_c *MockCustomDNSControl_GetDNSRecords_Call) RunAndReturn(run func() []ApiDNSRecord) *MockCustomDNSControl_GetDNSRecords_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// RemoveDNSRecord provides a mock function for the type MockCustomDNSControl
+func (_mock *MockCustomDNSControl) RemoveDNSRecord(domain string, recType string) error {
+	ret := _mock.Called(domain, recType)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RemoveDNSRecord")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(string, string) error); ok {
+		r0 = returnFunc(domain, recType)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockCustomDNSControl_RemoveDNSRecord_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RemoveDNSRecord'
+type MockCustomDNSControl_RemoveDNSRecord_Call struct {
+	*mock.Call
+}
+
+// RemoveDNSRecord is a helper method to define mock.On call
+//   - domain string
+//   - recType string
+func (_e *MockCustomDNSControl_Expecter) RemoveDNSRecord(domain any, recType any) *MockCustomDNSControl_RemoveDNSRecord_Call {
+	return &MockCustomDNSControl_RemoveDNSRecord_Call{Call: _e.mock.On("RemoveDNSRecord", domain, recType)}
+}
+
+func (_c *MockCustomDNSControl_RemoveDNSRecord_Call) Run(run func(domain string, recType string)) *MockCustomDNSControl_RemoveDNSRecord_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 string
+		if args[0] != nil {
+			arg0 = args[0].(string)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockCustomDNSControl_RemoveDNSRecord_Call) Return(err error) *MockCustomDNSControl_RemoveDNSRecord_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockCustomDNSControl_RemoveDNSRecord_Call) RunAndReturn(run func(domain string, recType string) error) *MockCustomDNSControl_RemoveDNSRecord_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// UpdateDNSRecord provides a mock function for the type MockCustomDNSControl
+func (_mock *MockCustomDNSControl) UpdateDNSRecord(domain string, records []ApiDNSRecord) error {
+	ret := _mock.Called(domain, records)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateDNSRecord")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(string, []ApiDNSRecord) error); ok {
+		r0 = returnFunc(domain, records)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockCustomDNSControl_UpdateDNSRecord_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateDNSRecord'
+type MockCustomDNSControl_UpdateDNSRecord_Call struct {
+	*mock.Call
+}
+
+// UpdateDNSRecord is a helper method to define mock.On call
+//   - domain string
+//   - records []ApiDNSRecord
+func (_e *MockCustomDNSControl_Expecter) UpdateDNSRecord(domain any, records any) *MockCustomDNSControl_UpdateDNSRecord_Call {
+	return &MockCustomDNSControl_UpdateDNSRecord_Call{Call: _e.mock.On("UpdateDNSRecord", domain, records)}
+}
+
+func (_c *MockCustomDNSControl_UpdateDNSRecord_Call) Run(run func(domain string, records []ApiDNSRecord)) *MockCustomDNSControl_UpdateDNSRecord_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 string
+		if args[0] != nil {
+			arg0 = args[0].(string)
+		}
+		var arg1 []ApiDNSRecord
+		if args[1] != nil {
+			arg1 = args[1].([]ApiDNSRecord)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockCustomDNSControl_UpdateDNSRecord_Call) Return(err error) *MockCustomDNSControl_UpdateDNSRecord_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockCustomDNSControl_UpdateDNSRecord_Call) RunAndReturn(run func(domain string, records []ApiDNSRecord) error) *MockCustomDNSControl_UpdateDNSRecord_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// NewMockStatsProvider creates a new instance of MockStatsProvider. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
+// The first argument is typically a *testing.T value.
+func NewMockStatsProvider(t interface {
+	mock.TestingT
+	Cleanup(func())
+}) *MockStatsProvider {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
+	mock := &MockStatsProvider{}
+	mock.Mock.Test(t)
+
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
+
+	return mock
+}
+
+// MockStatsProvider is an autogenerated mock type for the StatsProvider type
+type MockStatsProvider struct {
+	mock.Mock
+}
+
+type MockStatsProvider_Expecter struct {
+	mock *mock.Mock
+}
+
+func (_m *MockStatsProvider) EXPECT() *MockStatsProvider_Expecter {
+	return &MockStatsProvider_Expecter{mock: &_m.Mock}
+}
+
+// Stats provides a mock function for the type MockStatsProvider
+func (_mock *MockStatsProvider) Stats() stats.Result {
+	ret := _mock.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for Stats")
+	}
+
+	var r0 stats.Result
+	if returnFunc, ok := ret.Get(0).(func() stats.Result); ok {
+		r0 = returnFunc()
+	} else {
+		r0 = ret.Get(0).(stats.Result)
+	}
+	return r0
+}
+
+// MockStatsProvider_Stats_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Stats'
+type MockStatsProvider_Stats_Call struct {
+	*mock.Call
+}
+
+// Stats is a helper method to define mock.On call
+func (_e *MockStatsProvider_Expecter) Stats() *MockStatsProvider_Stats_Call {
+	return &MockStatsProvider_Stats_Call{Call: _e.mock.On("Stats")}
+}
+
+func (_c *MockStatsProvider_Stats_Call) Run(run func()) *MockStatsProvider_Stats_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockStatsProvider_Stats_Call) Return(result stats.Result) *MockStatsProvider_Stats_Call {
+	_c.Call.Return(result)
+	return _c
+}
+
+func (_c *MockStatsProvider_Stats_Call) RunAndReturn(run func() stats.Result) *MockStatsProvider_Stats_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// StatsEnabled provides a mock function for the type MockStatsProvider
+func (_mock *MockStatsProvider) StatsEnabled() bool {
+	ret := _mock.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for StatsEnabled")
+	}
+
+	var r0 bool
+	if returnFunc, ok := ret.Get(0).(func() bool); ok {
+		r0 = returnFunc()
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	return r0
+}
+
+// MockStatsProvider_StatsEnabled_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'StatsEnabled'
+type MockStatsProvider_StatsEnabled_Call struct {
+	*mock.Call
+}
+
+// StatsEnabled is a helper method to define mock.On call
+func (_e *MockStatsProvider_Expecter) StatsEnabled() *MockStatsProvider_StatsEnabled_Call {
+	return &MockStatsProvider_StatsEnabled_Call{Call: _e.mock.On("StatsEnabled")}
+}
+
+func (_c *MockStatsProvider_StatsEnabled_Call) Run(run func()) *MockStatsProvider_StatsEnabled_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockStatsProvider_StatsEnabled_Call) Return(b bool) *MockStatsProvider_StatsEnabled_Call {
+	_c.Call.Return(b)
+	return _c
+}
+
+func (_c *MockStatsProvider_StatsEnabled_Call) RunAndReturn(run func() bool) *MockStatsProvider_StatsEnabled_Call {
+	_c.Call.Return(run)
 	return _c
 }

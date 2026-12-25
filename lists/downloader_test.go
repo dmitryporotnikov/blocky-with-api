@@ -190,6 +190,66 @@ var _ = Describe("Downloader", func() {
 					Expect(failedDownloadCountEvtChannel).Should(Receive(Equal(server.URL)))
 				})
 		})
+		When("the context is cancelled during a download attempt", func() {
+			BeforeEach(func() {
+				sutConfig = config.Downloader{
+					Timeout:  config.Duration(2 * time.Second),
+					Attempts: 3,
+					Cooldown: config.Duration(2 * time.Second),
+				}
+			})
+			It("stops retrying and returns the cancellation", func(ctx context.Context) {
+				downloadCtx, cancel := context.WithCancel(ctx)
+				DeferCleanup(cancel)
+
+				var hits atomic.Int32
+				cancelServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					cancel()
+					rw.WriteHeader(http.StatusInternalServerError)
+				}))
+				DeferCleanup(cancelServer.Close)
+
+				start := time.Now()
+				reader, err := sut.DownloadFile(downloadCtx, cancelServer.URL)
+
+				Expect(time.Since(start)).Should(BeNumerically("<", time.Second))
+				Expect(err).Should(MatchError(context.Canceled))
+				Expect(reader).Should(BeNil())
+				Expect(hits.Load()).Should(BeNumerically("==", 1))
+				Expect(failedDownloadCountEvtChannel).Should(HaveLen(1))
+			})
+		})
+		When("attempts is 0", func() {
+			BeforeEach(func() {
+				sutConfig = config.Downloader{
+					Timeout:  config.Duration(2 * time.Second),
+					Attempts: 0,
+					Cooldown: config.Duration(time.Millisecond),
+				}
+			})
+			It("uses the default of 3 attempts instead of retrying until a download succeeds", func(ctx context.Context) {
+				downloadCtx, cancel := context.WithCancel(ctx)
+				DeferCleanup(cancel)
+
+				// A fourth request means the retries are unbounded: cancel so the spec ends.
+				var hits atomic.Int32
+				failingServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+					if hits.Add(1) > 3 {
+						cancel()
+					}
+					rw.WriteHeader(http.StatusNotFound)
+				}))
+				DeferCleanup(failingServer.Close)
+
+				reader, err := sut.DownloadFile(downloadCtx, failingServer.URL)
+
+				Expect(hits.Load()).Should(BeNumerically("==", 3))
+				Expect(err).Should(MatchError(ContainSubstring("got status code 404")))
+				Expect(reader).Should(BeNil())
+				Expect(failedDownloadCountEvtChannel).Should(HaveLen(3))
+			})
+		})
 		When("DNS resolution of passed URL fails", func() {
 			BeforeEach(func() {
 				sutConfig = config.Downloader{
@@ -235,6 +295,42 @@ var _ = Describe("Downloader", func() {
 				Expect(err).Should(HaveOccurred())
 
 				Expect(proxy.RequestTarget()).Should(Equal("example.com"))
+			})
+		})
+
+		When("download() is called directly", func() {
+			BeforeEach(func() {
+				server = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+					rw.Header().Set("ETag", `"abc123"`)
+					_, _ = rw.Write([]byte("a.com\nb.com"))
+				}))
+				DeferCleanup(server.Close)
+			})
+
+			It("surfaces the status code, headers and body", func(ctx context.Context) {
+				resp, err := sut.download(ctx, server.URL, nil)
+				Expect(err).Should(Succeed())
+				Expect(resp.statusCode).Should(Equal(http.StatusOK))
+				Expect(resp.header.Get("ETag")).Should(Equal(`"abc123"`))
+
+				DeferCleanup(resp.body.Close)
+				buf := new(strings.Builder)
+				_, err = io.Copy(buf, resp.body)
+				Expect(err).Should(Succeed())
+				Expect(buf.String()).Should(Equal("a.com\nb.com"))
+			})
+
+			It("returns a 304 with nil body when the server reports not-modified", func(ctx context.Context) {
+				condServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+					Expect(req.Header.Get("If-None-Match")).Should(Equal(`"abc123"`))
+					rw.WriteHeader(http.StatusNotModified)
+				}))
+				DeferCleanup(condServer.Close)
+
+				resp, err := sut.download(ctx, condServer.URL, http.Header{"If-None-Match": {`"abc123"`}})
+				Expect(err).Should(Succeed())
+				Expect(resp.statusCode).Should(Equal(http.StatusNotModified))
+				Expect(resp.body).Should(BeNil())
 			})
 		})
 	})

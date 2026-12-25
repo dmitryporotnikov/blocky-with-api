@@ -1,4 +1,5 @@
-//go:generate go tool go-enum -f=$GOFILE --marshal --names --values
+//go:generate go tool go-enum -f=$GOFILE --marshal --names --values --template ../tools/schemagen/templates/enum_description.tmpl
+//go:generate go run ../tools/schemagen
 package config
 
 import (
@@ -9,14 +10,18 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
 	"github.com/sirupsen/logrus"
 
 	. "github.com/0xERR0R/blocky/config/migration"
+	"github.com/0xERR0R/blocky/config/schema"
 	"github.com/0xERR0R/blocky/log"
 	"github.com/0xERR0R/blocky/util"
 	"github.com/creasty/defaults"
@@ -51,9 +56,9 @@ type Configurable interface {
 type NetProtocol uint16
 
 // IPVersion represents IP protocol version(s). ENUM(
-// dual // IPv4 and IPv6
-// v4   // IPv4 only
-// v6   // IPv6 only
+// dual // Use both IPv4 and IPv6.
+// v4 // Use IPv4 only.
+// v6 // Use IPv6 only.
 // )
 type IPVersion uint8
 
@@ -94,20 +99,22 @@ func (v *TLSVersion) validate(logger *logrus.Entry) {
 }
 
 // QueryLogType type of the query log ENUM(
-// console // use logger as fallback
-// none // no logging
-// mysql // MySQL or MariaDB database
-// postgresql // PostgreSQL database
-// csv // CSV file per day
-// csv-client // CSV file per day and client
-// timescale // Timescale database
+// console // Log to console output (used when no type is set).
+// none // Do not log any queries.
+// mysql // Log each query to an external MySQL or MariaDB database.
+// postgresql // Log each query to an external PostgreSQL database.
+// csv // Log to a CSV file (one per day).
+// csv-client // Log to a CSV file (one per day and per client).
+// timescale // Log each query to an external Timescale database.
+// sqlite // Log each query to a local SQLite database file.
+// dnstap // Export query/response events via dnstap (Frame Streams).
 // )
 type QueryLogType int16
 
 // InitStrategy startup strategy ENUM(
-// blocking // synchronously download blocking lists on startup
-// failOnError // synchronously download blocking lists on startup and shutdown on error
-// fast // asyncronously download blocking lists on startup
+// blocking // Initialization runs before DNS resolution starts; errors are logged but Blocky keeps running if possible.
+// failOnError // Like blocking but Blocky exits with an error if initialization fails.
+// fast // Blocky serves DNS immediately and runs initialization in the background.
 // )
 type InitStrategy uint16
 
@@ -143,8 +150,15 @@ func (s InitStrategy) Do(ctx context.Context, init func(context.Context) error, 
 // ENUM(clientIP,clientName,responseReason,responseAnswer,question,duration)
 type QueryLogField string
 
-// UpstreamStrategy data field to be logged
-// ENUM(parallel_best,strict,random)
+// ProxyProtocolType is a TCP listener family that requires a PROXY protocol header.
+// ENUM(dns,http,https,tls)
+type ProxyProtocolType string
+
+// UpstreamStrategy upstream server usage strategy ENUM(
+// parallel_best // Picks 2 random weighted resolvers per query and returns the fastest answer (default).
+// strict // Queries upstreams in strict order; the next is tried only if the previous fails.
+// random // Picks one random weighted resolver per query; another is tried on failure.
+// )
 type UpstreamStrategy uint8
 
 //nolint:gochecknoglobals
@@ -252,31 +266,71 @@ func (b *BootstrappedUpstream) UnmarshalYAML(unmarshal func(any) error) error {
 
 // Config main configuration
 type Config struct {
-	Upstreams        Upstreams           `yaml:"upstreams"`
-	ConnectIPVersion IPVersion           `yaml:"connectIPVersion"`
-	CustomDNS        CustomDNS           `yaml:"customDNS"`
-	Conditional      ConditionalUpstream `yaml:"conditional"`
-	Blocking         Blocking            `yaml:"blocking"`
-	ClientLookup     ClientLookup        `yaml:"clientLookup"`
-	Caching          Caching             `yaml:"caching"`
-	QueryLog         QueryLog            `yaml:"queryLog"`
-	Prometheus       Metrics             `yaml:"prometheus"`
-	Redis            Redis               `yaml:"redis"`
-	Log              log.Config          `yaml:"log"`
-	Ports            Ports               `yaml:"ports"`
-	MinTLSServeVer   TLSVersion          `default:"1.2"            yaml:"minTlsServeVersion"`
-	CertFile         string              `yaml:"certFile"`
-	KeyFile          string              `yaml:"keyFile"`
-	BootstrapDNS     BootstrapDNS        `yaml:"bootstrapDns"`
-	HostsFile        HostsFile           `yaml:"hostsFile"`
-	FQDNOnly         FQDNOnly            `yaml:"fqdnOnly"`
-	Filtering        Filtering           `yaml:"filtering"`
-	EDE              EDE                 `yaml:"ede"`
-	ECS              ECS                 `yaml:"ecs"`
-	SUDN             SUDN                `yaml:"specialUseDomains"`
-	DNS64            DNS64               `yaml:"dns64"`
-	DNSSEC           DNSSEC              `yaml:"dnssec"`
-	API              API                 `yaml:"api"`
+	// Upstream DNS servers and strategy configuration.
+	Upstreams Upstreams `yaml:"upstreams"`
+	// IP version used for outgoing connections (dual, v4, v6).
+	ConnectIPVersion IPVersion `yaml:"connectIPVersion"`
+	// Custom static DNS mappings and zone definitions.
+	CustomDNS CustomDNS `yaml:"customDNS"`
+	// Conditional upstream resolvers for specific domains.
+	Conditional ConditionalUpstream `yaml:"conditional"`
+	// Blocking configuration with allow/denylists and client groups.
+	Blocking Blocking `yaml:"blocking"`
+	// Client name lookup configuration for resolving client identifiers.
+	ClientLookup ClientLookup `yaml:"clientLookup"`
+	// DNS response caching settings.
+	Caching Caching `yaml:"caching"`
+	// Query logging configuration.
+	QueryLog QueryLog `yaml:"queryLog"`
+	// Prometheus metrics configuration.
+	Prometheus Metrics `yaml:"prometheus"`
+	// Go profiler (pprof) endpoints served under /debug.
+	Pprof Pprof `yaml:"pprof"`
+	// In-memory statistics subsystem (24h window), served at /api/stats.
+	Statistics Statistics `yaml:"statistics"`
+	// Redis configuration for cache and state synchronization between instances.
+	Redis Redis `yaml:"redis"`
+	// Logging configuration.
+	Log log.Config `yaml:"log"`
+	// Listen addresses for DNS, HTTP, HTTPS, and TLS.
+	Ports Ports `yaml:"ports"`
+	// IPs or CIDRs of HTTP proxies trusted to report the original client address.
+	TrustedProxies       []string `yaml:"trustedProxies"`
+	parsedTrustedProxies []*net.IPNet
+	// Minimum TLS version the DoT and DoH servers use to serve encrypted DNS requests.
+	MinTLSServeVer TLSVersion `default:"1.2" yaml:"minTlsServeVersion"`
+	// Path to the TLS certificate file for DoH and DoT; if empty, a self-signed certificate is generated.
+	CertFile string `yaml:"certFile"`
+	// Path to the TLS key file for DoH and DoT; if empty, a self-signed certificate is generated.
+	KeyFile string `yaml:"keyFile"`
+	// Bootstrap DNS servers used to resolve DoH/DoT upstream hostnames.
+	BootstrapDNS BootstrapDNS `yaml:"bootstrapDns"`
+	// Local hosts file resolution settings.
+	HostsFile HostsFile `yaml:"hostsFile"`
+	// When enabled, blocky returns NXDOMAIN immediately for non-FQDN queries.
+	FQDNOnly FQDNOnly `yaml:"fqdnOnly"`
+	// DNS query type filtering configuration.
+	Filtering Filtering `yaml:"filtering"`
+	// Extended DNS Errors (RFC 8914) configuration.
+	EDE EDE `yaml:"ede"`
+	// EDNS Client Subnet options.
+	ECS ECS `yaml:"ecs"`
+	// EDNS options that are passed on between clients and upstreams.
+	EDNS EDNS `yaml:"edns"`
+	// Special Use Domain Names (SUDN) blocking configuration.
+	SUDN SUDN `yaml:"specialUseDomains"`
+	// DNS64 synthesis configuration for IPv6-only clients (RFC 6147).
+	DNS64 DNS64 `yaml:"dns64"`
+	// DNSSEC validation configuration.
+	DNSSEC DNSSEC `yaml:"dnssec"`
+	// HTTP/3 (DoH3) server configuration.
+	HTTP3 HTTP3 `yaml:"http3"`
+	// REST API authentication.
+	API API `yaml:"api"`
+	// Per-client DNS query rate limiting configuration.
+	RateLimit RateLimit `yaml:"rateLimit"`
+	// DNS rebinding protection configuration.
+	RebindingProtection RebindingProtection `yaml:"rebindingProtection"`
 
 	// Deprecated options
 	Deprecated struct {
@@ -296,38 +350,164 @@ type Config struct {
 	} `yaml:",inline"`
 }
 
-type Ports struct {
-	DNS     ListenConfig `default:"53"         yaml:"dns"`
-	HTTP    ListenConfig `yaml:"http"`
-	HTTPS   ListenConfig `yaml:"https"`
-	TLS     ListenConfig `yaml:"tls"`
-	DOHPath string       `default:"/dns-query" yaml:"dohPath"`
-}
-
-func (c *Ports) LogConfig(logger *logrus.Entry) {
-	logger.Infof("DNS   = %s", c.DNS)
-	logger.Infof("TLS   = %s", c.TLS)
-	logger.Infof("HTTP  = %s", c.HTTP)
-	logger.Infof("HTTPS = %s", c.HTTPS)
-}
-
-// API contains configuration for the REST API
+// API contains the configuration of the REST API.
 type API struct {
-	APIKey string `yaml:"apiKey"`
+	// Key required in the X-API-Key header (or as a Bearer token) for every /api request.
+	// When empty, the API is accessible without authentication.
+	APIKey Secret `yaml:"apiKey"`
 }
 
-// IsEnabled returns true when API key is configured
+// IsEnabled implements `config.Configurable`.
 func (c *API) IsEnabled() bool {
 	return c.APIKey != ""
 }
 
 // LogConfig implements `config.Configurable`.
 func (c *API) LogConfig(logger *logrus.Entry) {
-	if c.APIKey != "" {
-		logger.Infof("API key: %s", secretObfuscator)
-	} else {
-		logger.Info("API key: not configured")
+	// Secret redacts itself when formatted, so the key never reaches the log.
+	logger.Infof("apiKey = %s", c.APIKey)
+}
+
+type Ports struct {
+	// Listen address(es) for DNS over TCP and UDP (default: 53).
+	DNS ListenConfig `default:"53" yaml:"dns"`
+	// Listen address(es) for HTTP (metrics, REST API, DoH).
+	HTTP ListenConfig `yaml:"http"`
+	// Listen address(es) for HTTPS (metrics, REST API, DoH).
+	HTTPS ListenConfig `yaml:"https"`
+	// Listen address(es) for DNS-over-TLS (DoT).
+	TLS ListenConfig `yaml:"tls"`
+	// URL path for DoH queries.
+	DOHPath string `default:"/dns-query" yaml:"dohPath"`
+	// Allow binding the DNS and DoT listeners to addresses that are not yet assigned to a network
+	// interface, via the Linux IP_FREEBIND socket option (e.g. for Tailscale/WireGuard/VRRP addresses
+	// brought up after startup). Has no effect on wildcard binds and is ignored, with a warning, on
+	// non-Linux platforms.
+	FreeBind bool `default:"false" yaml:"freeBind"`
+	// PROXY protocol listener families. List the TCP listeners that sit behind a trusted proxy and
+	// must require a PROXY protocol header before the connection is handled, e.g. [https, tls].
+	ProxyProtocol ProxyProtocolListeners `yaml:"proxyProtocol"`
+}
+
+// ProxyProtocolListeners is the set of TCP listener families that require a PROXY protocol header.
+type ProxyProtocolListeners []ProxyProtocolType
+
+// Has reports whether the given listener family requires the PROXY protocol.
+func (p ProxyProtocolListeners) Has(t ProxyProtocolType) bool {
+	return slices.Contains(p, t)
+}
+
+func (c *Ports) LogConfig(logger *logrus.Entry) {
+	logger.Infof("DNS      = %s", c.DNS)
+	logger.Infof("TLS      = %s", c.TLS)
+	logger.Infof("HTTP     = %s", c.HTTP)
+	logger.Infof("HTTPS    = %s", c.HTTPS)
+	logger.Infof("DOHPath  = %s", c.DOHPath)
+	logger.Infof("FreeBind = %t", c.FreeBind)
+	logger.Infof("PROXY protocol = %s", c.ProxyProtocol)
+}
+
+func (c *Ports) validate() error {
+	if c.DOHPath == "" {
+		return errors.New("dohPath must not be empty")
 	}
+
+	if !strings.HasPrefix(c.DOHPath, "/") {
+		return fmt.Errorf("dohPath must start with '/', got %q", c.DOHPath)
+	}
+
+	if strings.ContainsAny(c.DOHPath, " \t") {
+		return fmt.Errorf("dohPath must not contain whitespace, got %q", c.DOHPath)
+	}
+
+	if strings.Contains(c.DOHPath, "?") {
+		return fmt.Errorf("dohPath must not contain '?', got %q", c.DOHPath)
+	}
+
+	if strings.Contains(c.DOHPath, "#") {
+		return fmt.Errorf("dohPath must not contain '#', got %q", c.DOHPath)
+	}
+
+	seenProxyProtocolListeners := make(map[ProxyProtocolType]struct{}, len(c.ProxyProtocol))
+	for _, listener := range c.ProxyProtocol {
+		if _, ok := seenProxyProtocolListeners[listener]; ok {
+			return fmt.Errorf("ports.proxyProtocol contains duplicate listener family %q", listener)
+		}
+
+		seenProxyProtocolListeners[listener] = struct{}{}
+	}
+
+	for _, listener := range c.ProxyProtocol {
+		if listenConfig, ok := c.proxyProtocolListenConfig(listener); ok && len(listenConfig) == 0 {
+			return fmt.Errorf("ports.proxyProtocol includes %q but ports.%s is empty", listener, listener)
+		}
+	}
+
+	return nil
+}
+
+func (c *Ports) proxyProtocolListenConfig(listener ProxyProtocolType) (ListenConfig, bool) {
+	switch listener {
+	case ProxyProtocolTypeDns:
+		return c.DNS, true
+	case ProxyProtocolTypeHttp:
+		return c.HTTP, true
+	case ProxyProtocolTypeHttps:
+		return c.HTTPS, true
+	case ProxyProtocolTypeTls:
+		return c.TLS, true
+	default:
+		return nil, false
+	}
+}
+
+// PrivilegedPortCeiling is the first non-privileged TCP/UDP port. Ports below
+// it require CAP_NET_BIND_SERVICE (or root) to bind on Linux.
+const PrivilegedPortCeiling = 1024
+
+// PrivilegedPorts returns the configured listen addresses across DNS, HTTP,
+// HTTPS and TLS whose port is below PrivilegedPortCeiling.
+func (p *Ports) PrivilegedPorts() []string {
+	return p.PortsBelow(PrivilegedPortCeiling)
+}
+
+// PortsBelow returns the configured listen addresses across DNS, HTTP, HTTPS
+// and TLS whose port is below limit. Linux lets the first unprivileged port be
+// moved with the net.ipv4.ip_unprivileged_port_start sysctl, so callers that
+// know its value can pass it here instead of using PrivilegedPorts.
+func (p *Ports) PortsBelow(limit uint16) []string {
+	var below []string
+
+	for _, lc := range []ListenConfig{p.DNS, p.HTTP, p.HTTPS, p.TLS} {
+		for _, addr := range lc {
+			// Port 0 (OS-assigned ephemeral port) is never privileged.
+			if port, ok := extractPort(addr); ok && port > 0 && port < limit {
+				below = append(below, addr)
+			}
+		}
+	}
+
+	return below
+}
+
+// extractPort returns the port number of a listen address. It accepts every
+// ListenConfig form: "53", ":53", "1.2.3.4:53", "[::1]:853", "host:5353".
+func extractPort(addr string) (uint16, bool) {
+	if addr == "" {
+		return 0, false
+	}
+
+	portStr := addr
+	if _, splitPort, err := net.SplitHostPort(addr); err == nil {
+		portStr = splitPort
+	}
+
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return 0, false
+	}
+
+	return uint16(port), true
 }
 
 // split in two types to avoid infinite recursion. See `BootstrapDNS.UnmarshalYAML`.
@@ -352,6 +532,8 @@ type (
 	bootstrappedUpstream struct {
 		Upstream Upstream `yaml:"upstream"`
 		IPs      []net.IP `yaml:"ips"`
+		// Optional: read bootstrap nameservers from a resolv.conf(5) file at this path instead of listing them inline.
+		ResolvFile string `yaml:"resolvFile"`
 	}
 )
 
@@ -375,6 +557,7 @@ func (c *toEnable) LogConfig(logger *logrus.Entry) {
 }
 
 type Init struct {
+	// Startup strategy controlling how initialization failures are handled.
 	Strategy InitStrategy `default:"blocking" yaml:"strategy"`
 }
 
@@ -385,10 +568,14 @@ func (c *Init) LogConfig(logger *logrus.Entry) {
 type SourceLoading struct {
 	Init `yaml:",inline"`
 
-	Concurrency        uint       `default:"4"      yaml:"concurrency"`
-	MaxErrorsPerSource int        `default:"5"      yaml:"maxErrorsPerSource"`
-	RefreshPeriod      Duration   `default:"4h"     yaml:"refreshPeriod"`
-	Downloads          Downloader `yaml:"downloads"`
+	// Maximum number of sources downloaded and processed concurrently (default: 4).
+	Concurrency uint `default:"4" yaml:"concurrency"`
+	// Maximum parse errors per source before the source is considered invalid; -1 disables the limit.
+	MaxErrorsPerSource int `default:"5" yaml:"maxErrorsPerSource"`
+	// How often sources are reloaded; a value of 0 or less disables periodic refresh (default: 4h).
+	RefreshPeriod Duration `default:"4h" yaml:"refreshPeriod"`
+	// HTTP(S) download settings for remote sources.
+	Downloads Downloader `yaml:"downloads"`
 }
 
 func (c *SourceLoading) LogConfig(logger *logrus.Entry) {
@@ -458,18 +645,37 @@ func recoverToError(do func(context.Context) error, onPanic func(any) error) fun
 }
 
 type Downloader struct {
-	Timeout           Duration `default:"5s"    yaml:"timeout"`
-	ReadTimeout       Duration `default:"20s"   yaml:"readTimeout"`
-	ReadHeaderTimeout Duration `default:"20s"   yaml:"readHeaderTimeout"`
-	WriteTimeout      Duration `default:"20s"   yaml:"writeTimeout"`
-	Attempts          uint     `default:"3"     yaml:"attempts"`
-	Cooldown          Duration `default:"500ms" yaml:"cooldown"`
+	// Timeout per download attempt (default: 5s).
+	Timeout Duration `default:"5s" yaml:"timeout"`
+	// Timeout for reading the download response body (default: 20s).
+	ReadTimeout Duration `default:"20s" yaml:"readTimeout"`
+	// Timeout for reading the download response headers (default: 20s).
+	ReadHeaderTimeout Duration `default:"20s" yaml:"readHeaderTimeout"`
+	// Timeout for writing the downloaded file (default: 20s).
+	WriteTimeout Duration `default:"20s" yaml:"writeTimeout"`
+	// Number of download attempts before giving up (default: 3).
+	Attempts uint `default:"3" yaml:"attempts"`
+	// Pause between consecutive download attempts (default: 500ms).
+	Cooldown Duration `default:"500ms" yaml:"cooldown"`
+	// Directory for the on-disk download cache. When empty (default), downloads are
+	// fully stateless: nothing is written to disk and every source is downloaded in
+	// full on every refresh. When set, blocky uses HTTP conditional requests and
+	// serves unchanged/unavailable sources from this directory. Must be writable by
+	// the user blocky runs as (UID 100 in the container image), otherwise caching is
+	// silently skipped and downloads stay stateless.
+	CachePath string `yaml:"cachePath"`
 }
 
 func (c *Downloader) LogConfig(logger *logrus.Entry) {
 	logger.Infof("timeout = %s", c.Timeout)
 	logger.Infof("attempts = %d", c.Attempts)
 	logger.Debugf("cooldown = %s", c.Cooldown)
+
+	if c.CachePath != "" {
+		logger.Infof("cachePath = %s", c.CachePath)
+	} else {
+		logger.Debug("cachePath = (disabled, stateless downloads)")
+	}
 }
 
 func WithDefaults[T any]() (T, error) {
@@ -498,6 +704,31 @@ func LoadConfig(path string, mandatory bool) (rCfg *Config, rerr error) {
 	return loadConfig(logger, path, mandatory)
 }
 
+// LoadConfigWithLogger is LoadConfig logging what it finds in the config to logger
+func LoadConfigWithLogger(logger *logrus.Entry, path string, mandatory bool) (*Config, error) {
+	return loadConfig(logger, path, mandatory)
+}
+
+// loading is the logger of the config load in progress, for the checks that run while
+// yaml decodes a value and so can't be handed one
+//
+//nolint:gochecknoglobals
+var loading atomic.Pointer[logrus.Entry]
+
+// loadMu serializes loads, so loading belongs to one load at a time
+//
+//nolint:gochecknoglobals
+var loadMu sync.Mutex
+
+// loadLogger returns the logger of the config load in progress, or the global logger
+func loadLogger() *logrus.Entry {
+	if logger := loading.Load(); logger != nil {
+		return logger
+	}
+
+	return logrus.NewEntry(log.Log())
+}
+
 func loadConfig(logger *logrus.Entry, path string, mandatory bool) (rCfg *Config, rerr error) {
 	cfg, err := WithDefaults[Config]()
 	if err != nil {
@@ -510,6 +741,12 @@ func loadConfig(logger *logrus.Entry, path string, mandatory bool) (rCfg *Config
 		}
 	}()
 
+	loadMu.Lock()
+	defer loadMu.Unlock()
+
+	loading.Store(logger)
+	defer loading.Store(nil)
+
 	fs, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && !mandatory {
@@ -521,32 +758,24 @@ func loadConfig(logger *logrus.Entry, path string, mandatory bool) (rCfg *Config
 		return nil, fmt.Errorf("can't read config file(s): %w", err)
 	}
 
-	var (
-		data       []byte
-		prettyPath string
-	)
-
-	if fs.IsDir() {
-		prettyPath = filepath.Join(path, "*")
-
-		data, err = readFromDir(path, data)
-		if err != nil {
-			return nil, fmt.Errorf("can't read config files: %w", err)
-		}
-	} else {
-		prettyPath = path
-
-		data, err = os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("can't read config file: %w", err)
-		}
+	data, sources, prettyPath, err := readConfigSource(logger, path, fs)
+	if err != nil {
+		return nil, err
 	}
 
 	cfg.CustomDNS.Zone.configPath = prettyPath
 
-	err = unmarshalConfig(logger, data, &cfg)
+	err = unmarshalConfig(logger, data, &cfg, sources)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config from %s: %w", prettyPath, err)
+	}
+
+	if err := cfg.validate(logger); err != nil {
+		return nil, err
+	}
+
+	if err := cfg.Ports.validate(); err != nil {
+		return nil, err
 	}
 
 	// Normalize rewrite keys to lowercase after unmarshaling
@@ -556,12 +785,52 @@ func loadConfig(logger *logrus.Entry, path string, mandatory bool) (rCfg *Config
 	return &cfg, nil
 }
 
+// readConfigSource reads the raw config bytes for path, which is either a
+// single YAML file or a directory of YAML files merged in walk order. For a
+// directory it logs the merge order (so failures still name the files), then
+// merges and returns the per-file sources for post-merge error attribution.
+// prettyPath is the user-facing path used in error messages.
+func readConfigSource(
+	logger *logrus.Entry, path string, fs os.FileInfo,
+) (data []byte, sources []configFile, prettyPath string, err error) {
+	if fs.IsDir() {
+		prettyPath = filepath.Join(path, "*")
+
+		sources, err = readFromDir(path)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("can't read config files: %w", err)
+		}
+
+		logConfigSources(logger, sources)
+
+		data, err = mergeConfigFiles(sources)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("can't merge config files: %w", err)
+		}
+
+		return data, sources, prettyPath, nil
+	}
+
+	prettyPath = path
+
+	data, err = os.ReadFile(path)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("can't read config file: %w", err)
+	}
+
+	return data, sources, prettyPath, nil
+}
+
 // isYAMLFile checks if a file path has a YAML extension (.yml or .yaml)
 func isYAMLFile(filePath string) bool {
 	return strings.HasSuffix(filePath, ".yml") || strings.HasSuffix(filePath, ".yaml")
 }
 
-func readFromDir(path string, data []byte) ([]byte, error) {
+// readFromDir collects all YAML config files under path in lexical walk
+// order, which defines the merge precedence (later files win).
+func readFromDir(path string) ([]configFile, error) {
+	var files []configFile
+
 	err := filepath.WalkDir(path, func(filePath string, d os.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("error accessing %s: %w", filePath, err)
@@ -586,13 +855,12 @@ func readFromDir(path string, data []byte) ([]byte, error) {
 			return nil
 		}
 
-		fileData, err := os.ReadFile(filePath)
+		fileData, err := os.ReadFile(filePath) //nolint:gosec // config dir is admin-controlled; TOCTOU risk is acceptable
 		if err != nil {
 			return fmt.Errorf("failed to read config file %s: %w", filePath, err)
 		}
 
-		data = append(data, []byte("\n")...)
-		data = append(data, fileData...)
+		files = append(files, configFile{path: filePath, data: fileData})
 
 		return nil
 	})
@@ -600,7 +868,22 @@ func readFromDir(path string, data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("failed to walk directory %s: %w", path, err)
 	}
 
-	return data, nil
+	return files, nil
+}
+
+// logConfigSources logs the merge order so users can tell which file wins a
+// conflict.
+func logConfigSources(logger *logrus.Entry, files []configFile) {
+	if len(files) == 0 {
+		return
+	}
+
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
+		paths = append(paths, f.path)
+	}
+
+	logger.Infof("loading config files in merge order (later files win conflicts): %s", strings.Join(paths, ", "))
 }
 
 // isRegularFile follows symlinks, so the result is `true` for a symlink to a regular file.
@@ -615,10 +898,32 @@ func isRegularFile(path string) (bool, error) {
 	return isRegular, nil
 }
 
-func unmarshalConfig(logger *logrus.Entry, data []byte, cfg *Config) error {
+// unmarshalConfig decodes data into cfg. sources, when non-empty, are the
+// individual files that were merged to produce data; they are used to attribute
+// schema findings to specific source files on the error path.
+func unmarshalConfig(logger *logrus.Entry, data []byte, cfg *Config, sources []configFile) error {
 	err := yaml.UnmarshalStrict(data, cfg)
 	if err != nil {
+		// Enrich the already-failing path with field-path schema errors,
+		// keeping the underlying yaml error for detail. This never rejects a
+		// config blocky would accept: we only reach here because
+		// UnmarshalStrict already failed.
+		// In folder mode the yaml error's line numbers refer to the merged
+		// document, not any source file; the reconciled findings below carry
+		// the file attribution.
+		if lines := reconcileSchemaErrors(data, sources); len(lines) > 0 {
+			return fmt.Errorf("wrong file structure: %w\n%s", err, strings.Join(lines, "\n"))
+		}
+
 		return fmt.Errorf("wrong file structure: %w", err)
+	}
+
+	// Success path: the schema disagreeing here is a potential gap in the
+	// schema, never a config error. Warn, never fail.
+	if schemaErrs, sErr := schema.ValidateYAML(data); sErr == nil && len(schemaErrs) > 0 {
+		for _, e := range schemaErrs {
+			logger.Warnf("config does not match schema (possible schema gap, please report): %s", e)
+		}
 	}
 
 	usesDepredOpts := cfg.migrate(logger)
@@ -626,9 +931,71 @@ func unmarshalConfig(logger *logrus.Entry, data []byte, cfg *Config) error {
 		logger.Error("configuration uses deprecated options, see warning logs for details")
 	}
 
-	cfg.validate(logger)
-
 	return nil
+}
+
+// reconcileSchemaErrors validates the merged document and returns an indented
+// bullet list of findings attributed to their source files where possible.
+//
+// Algorithm:
+//   - mergedFindings = schema.ValidateYAML(data)  — ground truth post-merge.
+//   - perSource[i]   = set of finding strings from validating sources[i],
+//     merged with itself first so multi-document files are checked in full.
+//   - For each merged finding: emit one line per matching source file, or a
+//     plain line when no source file reproduces the finding.
+//
+// Each merged finding appears exactly once. False per-file findings (not
+// present in the merged set) are never shown. With sources nil/empty every
+// finding is plain — byte-identical to the former single-file output.
+func reconcileSchemaErrors(data []byte, sources []configFile) []string {
+	mergedErrs, sErr := schema.ValidateYAML(data)
+	if sErr != nil || len(mergedErrs) == 0 {
+		return nil
+	}
+
+	// Build a per-source set of finding strings for attribution.
+	perSource := make([]map[string]struct{}, len(sources))
+
+	for i, src := range sources {
+		set := make(map[string]struct{})
+
+		// Validate the source the same multi-document-aware way it was merged.
+		// schema.ValidateYAML uses yaml.v2's single-document Unmarshal, so a
+		// multi-document file (---) would otherwise only have its first
+		// document checked, dropping attribution for findings introduced by a
+		// later document. Merging the file with itself collapses its documents
+		// exactly as the real merge did, so attribution sees every document.
+		if srcData, mErr := mergeConfigFiles([]configFile{src}); mErr == nil {
+			if srcErrs, sErr2 := schema.ValidateYAML(srcData); sErr2 == nil {
+				for _, e := range srcErrs {
+					set[e.String()] = struct{}{}
+				}
+			}
+		}
+
+		perSource[i] = set
+	}
+
+	// Emit each merged finding once, attributed to matching source files or plain.
+	lines := make([]string, 0, len(mergedErrs))
+
+	for _, f := range mergedErrs {
+		key := f.String()
+		attributed := false
+
+		for i, src := range sources {
+			if _, ok := perSource[i][key]; ok {
+				lines = append(lines, "  - "+src.path+": "+key)
+				attributed = true
+			}
+		}
+
+		if !attributed {
+			lines = append(lines, "  - "+key)
+		}
+	}
+
+	return lines
 }
 
 func (cfg *Config) migrate(logger *logrus.Entry) bool {
@@ -664,7 +1031,18 @@ func (cfg *Config) migrate(logger *logrus.Entry) bool {
 	return usesDepredOpts
 }
 
-func (cfg *Config) validate(logger *logrus.Entry) {
+// ParsedTrustedProxies returns the proxy networks validated at configuration load.
+func (cfg *Config) ParsedTrustedProxies() []*net.IPNet { return cfg.parsedTrustedProxies }
+
+func (cfg *Config) validate(logger *logrus.Entry) error {
+	cfg.parsedTrustedProxies = nil
+	for _, entry := range cfg.TrustedProxies {
+		network, err := parseCIDRorIP(entry)
+		if err != nil {
+			return fmt.Errorf("trustedProxies: %w", err)
+		}
+		cfg.parsedTrustedProxies = append(cfg.parsedTrustedProxies, network)
+	}
 	cfg.MinTLSServeVer.validate(logger)
 	cfg.Upstreams.validate(logger)
 
@@ -673,10 +1051,33 @@ func (cfg *Config) validate(logger *logrus.Entry) {
 		logger.Warn(err)
 	}
 
+	if err := cfg.CustomDNS.validate(); err != nil {
+		return err
+	}
+
+	if err := cfg.Caching.validate(); err != nil {
+		return err
+	}
+
+	if cfg.Caching.IsEnabled() && cfg.Caching.Prefetching && len(cfg.Upstreams.Groups) > 1 {
+		logger.Warn("Prefetching is enabled but there is more than one upstream group. " +
+			"No answer is reloaded: a reload has no client, whose group it could ask.")
+	}
+
 	// DNS64 validation
 	if err := cfg.DNS64.validate(logger, &cfg.Filtering, &cfg.Caching); err != nil {
-		logger.Fatal(err)
+		return err
 	}
+
+	if err := cfg.RateLimit.validate(); err != nil {
+		return err
+	}
+
+	if err := cfg.EDNS.validate(); err != nil {
+		return err
+	}
+
+	return cfg.RebindingProtection.validate()
 }
 
 // ConvertPort converts string representation into a valid port (0 - 65535)

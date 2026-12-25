@@ -7,13 +7,12 @@ import (
 	"time"
 
 	"github.com/0xERR0R/blocky/config"
-	"github.com/0xERR0R/blocky/util"
 	"github.com/miekg/dns"
 	"github.com/onsi/ginkgo/v2"
 )
 
 type MockUDPUpstreamServer struct {
-	callCount int32
+	callCount atomic.Int32
 	ln        *net.UDPConn
 	answerFn  func(request *dns.Msg) (response *dns.Msg)
 }
@@ -27,18 +26,7 @@ func NewMockUDPUpstreamServer() *MockUDPUpstreamServer {
 }
 
 func (t *MockUDPUpstreamServer) WithAnswerRR(answers ...string) *MockUDPUpstreamServer {
-	t.answerFn = func(request *dns.Msg) (response *dns.Msg) {
-		msg := new(dns.Msg)
-
-		for _, a := range answers {
-			rr, err := dns.NewRR(a)
-			util.FatalOnError("can't create RR", err)
-
-			msg.Answer = append(msg.Answer, rr)
-		}
-
-		return msg
-	}
+	t.answerFn = rrAnswerFn(answers...)
 
 	return t
 }
@@ -52,12 +40,7 @@ func (t *MockUDPUpstreamServer) WithAnswerMsg(answer *dns.Msg) *MockUDPUpstreamS
 }
 
 func (t *MockUDPUpstreamServer) WithAnswerError(errorCode int) *MockUDPUpstreamServer {
-	t.answerFn = func(request *dns.Msg) (response *dns.Msg) {
-		msg := new(dns.Msg)
-		msg.Rcode = errorCode
-
-		return msg
-	}
+	t.answerFn = errorAnswerFn(errorCode)
 
 	return t
 }
@@ -84,11 +67,11 @@ func (t *MockUDPUpstreamServer) WithDelay(delay time.Duration) *MockUDPUpstreamS
 }
 
 func (t *MockUDPUpstreamServer) GetCallCount() int {
-	return int(atomic.LoadInt32(&t.callCount))
+	return int(t.callCount.Load())
 }
 
 func (t *MockUDPUpstreamServer) ResetCallCount() {
-	atomic.StoreInt32(&t.callCount, 0)
+	t.callCount.Store(0)
 }
 
 func (t *MockUDPUpstreamServer) Close() {
@@ -99,10 +82,10 @@ func (t *MockUDPUpstreamServer) Close() {
 
 func createConnection() *net.UDPConn {
 	a, err := net.ResolveUDPAddr("udp4", ":0")
-	util.FatalOnError("can't resolve address: ", err)
+	panicOnError("can't resolve address: ", err)
 
 	ln, err := net.ListenUDP("udp4", a)
-	util.FatalOnError("can't create connection: ", err)
+	panicOnError("can't create connection: ", err)
 
 	return ln
 }
@@ -111,10 +94,10 @@ func (t *MockUDPUpstreamServer) Start() config.Upstream {
 	ln := createConnection()
 
 	ladr := ln.LocalAddr().String()
-	host := strings.Split(ladr, ":")[0]
-	p, err := config.ConvertPort(strings.Split(ladr, ":")[1])
+	host, portStr, _ := strings.Cut(ladr, ":")
+	p, err := config.ConvertPort(portStr)
 
-	util.FatalOnError("can't convert port: ", err)
+	panicOnError("can't convert port: ", err)
 
 	port := p
 	t.ln = ln
@@ -136,11 +119,11 @@ func (t *MockUDPUpstreamServer) Start() config.Upstream {
 				msg := new(dns.Msg)
 				err = msg.Unpack(buffer[0:n])
 
-				util.FatalOnError("can't deserialize message: ", err)
+				panicOnError("can't deserialize message: ", err)
+
+				t.callCount.Add(1)
 
 				response := t.answerFn(msg)
-
-				atomic.AddInt32(&t.callCount, 1)
 				// nil should indicate an error
 				if response == nil {
 					_, _ = ln.WriteToUDP([]byte("dummy"), addr)
@@ -148,15 +131,8 @@ func (t *MockUDPUpstreamServer) Start() config.Upstream {
 					return
 				}
 
-				rCode := response.Rcode
-				response.SetReply(msg)
-
-				if rCode != 0 {
-					response.Rcode = rCode
-				}
-
-				b, err := response.Pack()
-				util.FatalOnError("can't serialize message: ", err)
+				b, err := mockReply(msg, response).Pack()
+				panicOnError("can't serialize message: ", err)
 
 				_, _ = ln.WriteToUDP(b, addr)
 			}()

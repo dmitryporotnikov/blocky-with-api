@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 
 	"github.com/0xERR0R/blocky/config"
-	"github.com/0xERR0R/blocky/util"
 	"github.com/miekg/dns"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/quic-go/quic-go"
@@ -24,12 +23,16 @@ import (
 
 // MockDoQUpstreamServer is a mock DNS-over-QUIC server for testing.
 type MockDoQUpstreamServer struct {
-	callCount int32
-	connCount int32
+	callCount atomic.Int32
+	connCount atomic.Int32
 	listener  *quic.Listener
 	transport *quic.Transport
 	udpConn   *net.UDPConn
 	answerFn  func(request *dns.Msg) (response *dns.Msg)
+
+	// replyFn returns the message that is sent as it is, if it is set: what answerFn returns
+	// is made the reply to the request first (see mockReply)
+	replyFn func(request *dns.Msg) *dns.Msg
 }
 
 func NewMockDoQUpstreamServer() *MockDoQUpstreamServer {
@@ -40,38 +43,40 @@ func NewMockDoQUpstreamServer() *MockDoQUpstreamServer {
 }
 
 func (t *MockDoQUpstreamServer) WithAnswerRR(answers ...string) *MockDoQUpstreamServer {
-	t.answerFn = func(_ *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		for _, a := range answers {
-			rr, err := dns.NewRR(a)
-			util.FatalOnError("can't create RR", err)
-			msg.Answer = append(msg.Answer, rr)
-		}
-
-		return msg
-	}
+	t.answerFn = rrAnswerFn(answers...)
 
 	return t
 }
 
 func (t *MockDoQUpstreamServer) WithAnswerError(errorCode int) *MockDoQUpstreamServer {
-	t.answerFn = func(_ *dns.Msg) *dns.Msg {
-		msg := new(dns.Msg)
-		msg.Rcode = errorCode
-
-		return msg
-	}
+	t.answerFn = errorAnswerFn(errorCode)
 
 	return t
 }
 
+// WithReply makes the server send what fn returns as it is, so that a reply can be one that
+// does not fit its query.
+func (t *MockDoQUpstreamServer) WithReply(fn func(request *dns.Msg) *dns.Msg) *MockDoQUpstreamServer {
+	t.replyFn = fn
+
+	return t
+}
+
+func (t *MockDoQUpstreamServer) reply(request *dns.Msg) *dns.Msg {
+	if t.replyFn != nil {
+		return t.replyFn(request)
+	}
+
+	return mockReply(request, t.answerFn(request))
+}
+
 func (t *MockDoQUpstreamServer) GetCallCount() int {
-	return int(atomic.LoadInt32(&t.callCount))
+	return int(t.callCount.Load())
 }
 
 // GetConnCount returns the number of QUIC connections accepted by the server.
 func (t *MockDoQUpstreamServer) GetConnCount() int {
-	return int(atomic.LoadInt32(&t.connCount))
+	return int(t.connCount.Load())
 }
 
 func (t *MockDoQUpstreamServer) Close() {
@@ -90,15 +95,15 @@ func (t *MockDoQUpstreamServer) Close() {
 
 func generateSelfSignedCert() tls.Certificate {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	util.FatalOnError("can't generate key", err)
+	panicOnError("can't generate key", err)
 
 	template := x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		DNSNames:     []string{"localhost"},
+		DNSNames:     []string{localhostName},
 	}
 
 	certDER, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
-	util.FatalOnError("can't create certificate", err)
+	panicOnError("can't create certificate", err)
 
 	return tls.Certificate{
 		Certificate: [][]byte{certDER},
@@ -115,10 +120,10 @@ func (t *MockDoQUpstreamServer) Start() config.Upstream {
 	}
 
 	udpAddr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
-	util.FatalOnError("can't resolve address", err)
+	panicOnError("can't resolve address", err)
 
 	udpConn, err := net.ListenUDP("udp4", udpAddr)
-	util.FatalOnError("can't create UDP socket", err)
+	panicOnError("can't create UDP socket", err)
 
 	t.udpConn = udpConn
 
@@ -126,17 +131,17 @@ func (t *MockDoQUpstreamServer) Start() config.Upstream {
 	t.transport = tr
 
 	listener, err := tr.Listen(tlsConfig, &quic.Config{})
-	util.FatalOnError("can't create QUIC listener", err)
+	panicOnError("can't create QUIC listener", err)
 
 	t.listener = listener
 
 	go t.serve()
 
-	addr := udpConn.LocalAddr().(*net.UDPAddr)
+	addr := udpConn.LocalAddr().(*net.UDPAddr) //nolint:forcetypeassert // LocalAddr on a UDP conn is always *net.UDPAddr
 	port, err := config.ConvertPort(strconv.Itoa(addr.Port))
-	util.FatalOnError("can't convert port", err)
+	panicOnError("can't convert port", err)
 
-	return config.Upstream{Net: config.NetProtocolQuic, Host: "127.0.0.1", Port: port}
+	return config.Upstream{Net: config.NetProtocolQuic, Host: loopbackIPv4Str, Port: port}
 }
 
 func (t *MockDoQUpstreamServer) serve() {
@@ -146,7 +151,7 @@ func (t *MockDoQUpstreamServer) serve() {
 			return
 		}
 
-		atomic.AddInt32(&t.connCount, 1)
+		t.connCount.Add(1)
 
 		go t.handleConn(conn)
 	}
@@ -191,21 +196,15 @@ func (t *MockDoQUpstreamServer) handleStream(stream *quic.Stream) {
 		return
 	}
 
-	atomic.AddInt32(&t.callCount, 1)
+	t.callCount.Add(1)
 
-	response := t.answerFn(msg)
-	rCode := response.Rcode
-	response.SetReply(msg)
-
-	if rCode != 0 {
-		response.Rcode = rCode
-	}
+	response := t.reply(msg)
 
 	packed, err := response.Pack()
-	util.FatalOnError("can't serialize message", err)
+	panicOnError("can't serialize message", err)
 
 	buf := make([]byte, 2+len(packed))
-	binary.BigEndian.PutUint16(buf, uint16(len(packed)))
+	binary.BigEndian.PutUint16(buf, uint16(len(packed))) //nolint:gosec // DNS messages are bounded well below 64 KiB
 	copy(buf[2:], packed)
 
 	_, _ = stream.Write(buf)

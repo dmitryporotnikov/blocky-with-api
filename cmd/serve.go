@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,30 +24,109 @@ var (
 	done              = make(chan bool, 1)
 	isConfigMandatory = true
 	signals           = make(chan os.Signal, 1)
+
+	// raiseNetBindService is a seam so tests can stub the capability raise.
+	raiseNetBindService = util.RaiseNetBindService
+
+	// unprivilegedPortStartFile is a seam so tests can point at a fake sysctl.
+	unprivilegedPortStartFile = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
 )
 
 const shutdownTimeout = 10 * time.Second
 
 func newServeCommand() *cobra.Command {
 	return &cobra.Command{
-		Use:               "serve",
-		Args:              cobra.NoArgs,
-		Short:             "start blocky DNS server (default command)",
-		RunE:              startServer,
-		PersistentPreRunE: initConfigPreRun,
-		SilenceUsage:      true,
+		Use:          "serve",
+		Args:         cobra.NoArgs,
+		Short:        "start blocky DNS server (default command)",
+		RunE:         startServer,
+		SilenceUsage: true,
 	}
 }
 
-func startServer(_ *cobra.Command, _ []string) error {
-	printBanner()
+// privilegedPortCapHint describes how to satisfy the CAP_NET_BIND_SERVICE
+// requirement. start is the first port that doesn't need it.
+func privilegedPortCapHint(start uint16) string {
+	return fmt.Sprintf("grant CAP_NET_BIND_SERVICE (Kubernetes securityContext "+
+		"capabilities.add, or docker run --cap-add NET_BIND_SERVICE) or use a port >= %d", start)
+}
 
-	cfg, err := config.LoadConfig(configPath, isConfigMandatory)
+// warnMissingPrivilegedPortCapability raises CAP_NET_BIND_SERVICE if it is
+// available, and warns when a privileged port (see privilegedPorts) is
+// configured but the capability could not be obtained. It never fails: any
+// real bind error surfaces later from server.NewServer.
+func warnMissingPrivilegedPortCapability(ports config.Ports) {
+	effective, err := raiseNetBindService()
 	if err != nil {
-		return fmt.Errorf("unable to load configuration: %w", err)
+		if privileged, start := privilegedPorts(ports); len(privileged) > 0 {
+			log.Log().Warnf("could not adjust process capabilities (%v); binding "+
+				"privileged port(s) %s may fail — %s",
+				err, strings.Join(privileged, ", "), privilegedPortCapHint(start))
+
+			return
+		}
+
+		log.Log().Warnf("could not adjust process capabilities: %v", err)
+
+		return
 	}
 
-	log.Configure(&cfg.Log)
+	if effective {
+		return
+	}
+
+	if privileged, start := privilegedPorts(ports); len(privileged) > 0 {
+		log.Log().Warnf("configured to listen on privileged port(s) %s without "+
+			"CAP_NET_BIND_SERVICE; %s", strings.Join(privileged, ", "), privilegedPortCapHint(start))
+	}
+}
+
+// privilegedPorts returns the configured ports that need CAP_NET_BIND_SERVICE,
+// and the first port that doesn't.
+func privilegedPorts(ports config.Ports) ([]string, uint16) {
+	start := unprivilegedPortStart()
+
+	return ports.PortsBelow(start), start
+}
+
+// unprivilegedPortStart returns net.ipv4.ip_unprivileged_port_start, the first
+// port that can be bound without CAP_NET_BIND_SERVICE. Docker sets it to 0 in
+// a container's network namespace. When it can't be read (not Linux, or no
+// /proc), it falls back to config.PrivilegedPortCeiling.
+func unprivilegedPortStart() uint16 {
+	b, err := os.ReadFile(unprivilegedPortStartFile)
+	if err != nil {
+		return config.PrivilegedPortCeiling
+	}
+
+	start, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 16)
+	if err != nil {
+		return config.PrivilegedPortCeiling
+	}
+
+	return uint16(start)
+}
+
+// loadServerConfig loads the config, sets up logging from it and logs the banner
+func loadServerConfig() (*config.Config, error) {
+	cfg, err := loadConfig(isConfigMandatory, func(cfg *config.Config) {
+		log.Configure(&cfg.Log)
+		printBanner()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unable to load configuration: %w", err)
+	}
+
+	return cfg, nil
+}
+
+func startServer(_ *cobra.Command, _ []string) error {
+	cfg, err := loadServerConfig()
+	if err != nil {
+		return err
+	}
+
+	warnMissingPrivilegedPortCapability(cfg.Ports)
 
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 

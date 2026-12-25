@@ -6,6 +6,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/0xERR0R/blocky/log"
 	"github.com/0xERR0R/blocky/model"
+	"github.com/0xERR0R/blocky/stats"
 	"github.com/0xERR0R/blocky/util"
 	"github.com/go-chi/chi/v5"
 	"github.com/miekg/dns"
@@ -62,6 +64,14 @@ type CustomDNSControl interface {
 	GetDNSRecords() []ApiDNSRecord
 }
 
+// StatsProvider exposes the in-memory statistics snapshot.
+type StatsProvider interface {
+	// StatsEnabled reports whether statistics collection is active.
+	StatsEnabled() bool
+	// Stats returns the current snapshot.
+	Stats() stats.Result
+}
+
 func RegisterOpenAPIEndpoints(router chi.Router, impl StrictServerInterface) {
 	middleware := []StrictMiddlewareFunc{ctxWithHTTPRequestMiddleware}
 
@@ -77,11 +87,13 @@ func ctxWithHTTPRequestMiddleware(handler StrictHandlerFunc, operationID string)
 }
 
 type OpenAPIInterfaceImpl struct {
-	control      BlockingControl
-	querier      Querier
-	refresher    ListRefresher
-	cacheControl CacheControl
-	customDNS    CustomDNSControl
+	control        BlockingControl
+	querier        Querier
+	refresher      ListRefresher
+	cacheControl   CacheControl
+	customDNS      CustomDNSControl
+	stats          StatsProvider
+	trustedProxies []*net.IPNet
 }
 
 func NewOpenAPIInterfaceImpl(control BlockingControl,
@@ -89,13 +101,17 @@ func NewOpenAPIInterfaceImpl(control BlockingControl,
 	refresher ListRefresher,
 	cacheControl CacheControl,
 	customDNS CustomDNSControl,
+	statsProvider StatsProvider,
+	trustedProxies ...*net.IPNet,
 ) *OpenAPIInterfaceImpl {
 	return &OpenAPIInterfaceImpl{
-		control:      control,
-		querier:      querier,
-		refresher:    refresher,
-		cacheControl: cacheControl,
-		customDNS:    customDNS,
+		control:        control,
+		querier:        querier,
+		refresher:      refresher,
+		cacheControl:   cacheControl,
+		customDNS:      customDNS,
+		stats:          statsProvider,
+		trustedProxies: trustedProxies,
 	}
 }
 
@@ -178,10 +194,14 @@ func (i *OpenAPIInterfaceImpl) Query(ctx context.Context, request QueryRequestOb
 	httpReq, ok := ctx.Value(httpReqCtxKey{}).(*http.Request)
 	if ok {
 		serverHost = httpReq.Host
-		clientIP = util.HTTPClientIP(httpReq)
+		clientIP = util.HTTPClientIP(httpReq, i.trustedProxies...)
 	}
 
 	resp, err := i.querier.Query(ctx, serverHost, clientIP, dns.Fqdn(request.Body.Query), qType)
+	if errors.Is(err, model.ErrRateLimited) {
+		return Query429TextResponse("rate limit exceeded"), nil
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("query failed for '%s' (type %s): %w", request.Body.Query, request.Body.Type, err)
 	}
@@ -202,9 +222,73 @@ func (i *OpenAPIInterfaceImpl) CacheFlush(ctx context.Context,
 	return CacheFlush200Response{}, nil
 }
 
+func (i *OpenAPIInterfaceImpl) GetStats(_ context.Context, _ GetStatsRequestObject,
+) (GetStatsResponseObject, error) {
+	if i.stats == nil || !i.stats.StatsEnabled() {
+		return GetStats503TextResponse("statistics are disabled"), nil
+	}
+
+	return GetStats200JSONResponse(toAPIStats(i.stats.Stats())), nil
+}
+
+func toAPIStats(r stats.Result) ApiStats {
+	return ApiStats{
+		Start: r.Start,
+		End:   r.End,
+		Summary: ApiStatsSummary{
+			Queries:       r.Summary.Queries,
+			Cached:        r.Summary.Cached,
+			Forwarded:     r.Summary.Forwarded,
+			Blocked:       r.Summary.Blocked,
+			Filtered:      r.Summary.Filtered,
+			Local:         r.Summary.Local,
+			Dropped:       r.Summary.Dropped,
+			Errors:        r.Summary.Errors,
+			AvgResponseMs: r.Summary.AvgResponseMs,
+			CacheHitRate:  r.Summary.CacheHitRate,
+		},
+		ByResponseType:    r.ByResponseType,
+		ByQueryType:       r.ByQueryType,
+		ByResponseCode:    r.ByResponseCode,
+		PerHour:           toAPIHourPoints(r.PerHour),
+		TopDomains:        toAPINameCounts(r.TopDomains),
+		TopBlockedDomains: toAPINameCounts(r.TopBlockedDomains),
+		TopClients:        toAPINameCounts(r.TopClients),
+		Lists: ApiListCounts{
+			Denylist:  r.Lists.Denylist,
+			Allowlist: r.Lists.Allowlist,
+		},
+		Cache: ApiCacheStats{Entries: r.CacheEntries},
+	}
+}
+
+func toAPINameCounts(in []stats.NameCount) []ApiNameCount {
+	out := make([]ApiNameCount, 0, len(in))
+	for _, nc := range in {
+		out = append(out, ApiNameCount{Name: nc.Name, Count: nc.Count})
+	}
+
+	return out
+}
+
+func toAPIHourPoints(in []stats.HourPoint) []ApiHourPoint {
+	out := make([]ApiHourPoint, 0, len(in))
+	for _, p := range in {
+		out = append(out, ApiHourPoint{
+			Hour: p.Hour, Queries: p.Queries, Cached: p.Cached, Blocked: p.Blocked, Filtered: p.Filtered,
+		})
+	}
+
+	return out
+}
+
 func (i *OpenAPIInterfaceImpl) GetDnsRecords(_ context.Context,
 	_ GetDnsRecordsRequestObject,
 ) (GetDnsRecordsResponseObject, error) {
+	if i.customDNS == nil {
+		return GetDnsRecords500TextResponse("custom DNS is not enabled"), nil
+	}
+
 	records := i.customDNS.GetDNSRecords()
 
 	return GetDnsRecords200JSONResponse{Records: &records}, nil
@@ -213,6 +297,10 @@ func (i *OpenAPIInterfaceImpl) GetDnsRecords(_ context.Context,
 func (i *OpenAPIInterfaceImpl) AddDnsRecord(_ context.Context,
 	request AddDnsRecordRequestObject,
 ) (AddDnsRecordResponseObject, error) {
+	if i.customDNS == nil {
+		return AddDnsRecord400TextResponse("custom DNS is not enabled"), nil
+	}
+
 	if request.Body == nil {
 		return AddDnsRecord400TextResponse("request body is required"), nil
 	}
@@ -237,6 +325,10 @@ func (i *OpenAPIInterfaceImpl) AddDnsRecord(_ context.Context,
 func (i *OpenAPIInterfaceImpl) DeleteDnsRecord(_ context.Context,
 	request DeleteDnsRecordRequestObject,
 ) (DeleteDnsRecordResponseObject, error) {
+	if i.customDNS == nil {
+		return DeleteDnsRecord404TextResponse("custom DNS is not enabled"), nil
+	}
+
 	err := i.customDNS.DeleteDNSRecord(request.Domain)
 	if err != nil {
 		return DeleteDnsRecord404TextResponse(log.EscapeInput(err.Error())), nil
@@ -248,6 +340,10 @@ func (i *OpenAPIInterfaceImpl) DeleteDnsRecord(_ context.Context,
 func (i *OpenAPIInterfaceImpl) UpdateDnsRecord(_ context.Context,
 	request UpdateDnsRecordRequestObject,
 ) (UpdateDnsRecordResponseObject, error) {
+	if i.customDNS == nil {
+		return UpdateDnsRecord400TextResponse("custom DNS is not enabled"), nil
+	}
+
 	if request.Body == nil {
 		return UpdateDnsRecord400TextResponse("request body is required"), nil
 	}
